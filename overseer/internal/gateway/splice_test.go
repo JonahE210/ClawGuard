@@ -163,6 +163,11 @@ func TestForcedToolName(t *testing.T) {
 		{"required", `"required"`, "", false},
 		{"pinned", `{"type":"function","function":{"name":"run_shell"}}`, "run_shell", true},
 		{"unrecognised object", `{"type":"something_new"}`, "", false},
+		// Each half of the guard, pinned separately. The case above is caught
+		// by either half alone, so without these two the check degrades to one
+		// condition without a test noticing.
+		{"function type, no name", `{"type":"function"}`, "", false},
+		{"other type carrying a name", `{"type":"something_new","function":{"name":"run_shell"}}`, "", false},
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
@@ -296,6 +301,34 @@ func TestSplice_DropsRequiredWhenEverythingIsStripped(t *testing.T) {
 
 	if req.ToolChoice != nil {
 		t.Errorf("tool_choice = %s, want it dropped: no tools remain to satisfy it", req.ToolChoice)
+	}
+	if !res.ToolChoiceDropped {
+		t.Error("ToolChoiceDropped not reported")
+	}
+}
+
+// The same incoherence without a wholesale strip. At tier 1 the profile still
+// permits tools in principle — ToolsStripped() is false — but the only tool this
+// client offered was removed, so "required" has nothing to satisfy it either.
+// Keying the check on ToolsStripped() rather than on an empty result leaves this
+// case broken, and no other test in this file can tell the two apart.
+func TestSplice_DropsRequiredWhenNothingSurvivesWithoutAWholesaleStrip(t *testing.T) {
+	reg := testRegistry()
+	req := requestWithTools(t, "run_shell")
+	req.ToolChoice = json.RawMessage(`"required"`)
+
+	p := capability.ProfileFor(capability.TierConstrained)
+	if p.ToolsStripped() {
+		t.Fatal("precondition: tier 1 must not strip wholesale, or this proves nothing")
+	}
+
+	res := req.Splice(reg, p)
+
+	if len(res.Kept) != 0 {
+		t.Fatalf("precondition: expected nothing to survive, kept %v", res.Kept)
+	}
+	if req.ToolChoice != nil {
+		t.Errorf("tool_choice = %s, want it dropped: nothing survived to satisfy it", req.ToolChoice)
 	}
 	if !res.ToolChoiceDropped {
 		t.Error("ToolChoiceDropped not reported")

@@ -58,9 +58,10 @@ Tool splicing and model routing, divided the same way.
 | `PersistDemotions` rename and gating, `tool_choice` modelled on `ChatRequest` | Assisted |
 | All test files in `internal/gateway` | Assisted |
 | `ChatRequest.FilterTools` | Mine |
-| `ChatRequest.ForcedToolName` | Mine |
+| `ChatRequest.ForcedToolName` | Assisted — union shape and guards worked out together, code written by Claude |
 | `ChatRequest.UnknownTools` | Mine |
-| `ChatRequest.Splice` reconciliation policy | Mine, reviewed |
+| `ChatRequest.Splice` — tool bookkeeping, `tool_choice` trigger 1 (pinned to a stripped tool) | Mine |
+| `ChatRequest.Splice` — `Removed` set difference, `tool_choice` trigger 2 (`"required"` with nothing left) | Assisted |
 | `TOOL_VALIDATOR` recording, model routing, the `Apply` path | Assisted |
 
 ## Phase 4 — deliberately split

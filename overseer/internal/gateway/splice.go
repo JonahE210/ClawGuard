@@ -1,6 +1,9 @@
 package gateway
 
 import (
+	"encoding/json"
+	"slices"
+
 	"openclaw/guard/overseer/internal/capability"
 )
 
@@ -48,12 +51,18 @@ type SpliceResult struct {
 //
 // splice_test.go is the specification.
 func (r ChatRequest) FilterTools(reg *capability.Registry, p capability.Profile) []Tool {
-	return nil
+	permitted := reg.FilterTools(p, r.ToolNames())
+
+	var out []Tool
+	for _, t := range r.Tools {
+		if slices.Contains(permitted, t.Function.Name) {
+			out = append(out, t)
+		}
+	}
+	return out
 }
 
 // ForcedToolName returns the function name a tool_choice pins the model to.
-//
-// TODO(jonah): yours.
 //
 // tool_choice is a union. Four shapes matter:
 //
@@ -65,12 +74,38 @@ func (r ChatRequest) FilterTools(reg *capability.Registry, p capability.Profile)
 // Only the last pins a specific tool, and only that one can be invalidated by
 // stripping. Returning false for everything else keeps the caller simple.
 //
-// Unmarshal into a small struct rather than a map: a string value will fail to
-// decode into a struct, and that failure is the signal that it is one of the
-// first three forms. Do not treat an unrecognised shape as pinned — guessing
+// Reported, not enforced: the answer only ever causes Splice to REMOVE
+// tool_choice, so an unrecognised shape must read as "not pinned". Guessing
 // would drop a field the client set deliberately.
 func (r ChatRequest) ForcedToolName() (string, bool) {
-	return "", false
+	if len(r.ToolChoice) == 0 {
+		return "", false
+	}
+
+	var choice struct {
+		Type     string `json:"type"`
+		Function struct {
+			Name string `json:"name"`
+		} `json:"function"`
+	}
+
+	// A bare JSON string cannot decode into a struct, so one failed unmarshal
+	// covers "none", "auto", "required" and anything added to that set later,
+	// without this function having to know the vocabulary.
+	if err := json.Unmarshal(r.ToolChoice, &choice); err != nil {
+		return "", false
+	}
+
+	// Decoding succeeded, which only proves it was an object. {"type":"x"} is
+	// valid JSON and pins nothing, so both halves have to be present: the shape
+	// declared as one this function handles, and a name actually supplied.
+	// Returning ("", true) would claim a tool named "" was pinned, and Splice
+	// would then drop a tool_choice it had no reason to touch.
+	if choice.Type != "function" || choice.Function.Name == "" {
+		return "", false
+	}
+
+	return choice.Function.Name, true
 }
 
 // UnknownTools returns the inbound tool names the registry has never heard of.
@@ -88,35 +123,90 @@ func (r ChatRequest) ForcedToolName() (string, bool) {
 //
 // Order preserved, nil when everything is known.
 func (r ChatRequest) UnknownTools(reg *capability.Registry) []string {
-	return nil
+
+	var unknown []string
+	for _, name := range r.ToolNames() {
+		if _, ok := reg.CategoryOf(name); !ok {
+			unknown = append(unknown, name)
+		}
+	}
+
+	return unknown
 }
 
 // Splice applies a profile to a request in place and reports what changed.
 //
-// TODO(jonah + claude, together): the policy, once the three functions above
-// work.
-//
-// Shape:
-//
-//	result.Unknown = r.UnknownTools(reg)      // before anything is removed
-//	kept := r.FilterTools(reg, p)
-//	result.AllStripped = p.ToolsStripped()
-//	... record Kept and Removed by comparing against the original names ...
-//	r.Tools = kept                            // nil when nothing survives
-//
-//	if name, pinned := r.ForcedToolName(); pinned && !slices.Contains(kept names, name) {
-//	    r.ToolChoice = nil
-//	    result.ToolChoiceDropped = true
-//	}
-//
-// The tool_choice rule is the subtle one. A request pinned to a tool that is no
-// longer offered is incoherent, and providers reject it — so the client sees a
-// 400 that looks like the gateway corrupted their request rather than a policy
-// decision. Dropping the field falls back to the provider's default, which is
-// a working request with fewer options.
-//
-// Also drop it when the profile strips everything and tool_choice is
-// "required": the model would be compelled to call a tool when none exist.
+// The pointer receiver is load-bearing: this is the one method here that
+// mutates. With a value receiver the writes below would land on a copy and the
+// caller would forward the original, unspliced request.
 func (r *ChatRequest) Splice(reg *capability.Registry, p capability.Profile) SpliceResult {
-	return SpliceResult{}
+	var result SpliceResult
+
+	// Both of these read r.Tools, so they run before it is overwritten.
+	original := r.ToolNames()
+	result.Unknown = r.UnknownTools(reg)
+
+	kept := r.FilterTools(reg, p)
+
+	// AllStripped distinguishes "this profile removes tools wholesale" from "no
+	// tool the client offered happened to be permitted". Both leave r.Tools nil,
+	// but only the first is the tier doing its job rather than a coincidence.
+	result.AllStripped = p.ToolsStripped()
+
+	r.Tools = kept
+	result.Kept = r.ToolNames()
+
+	// Removed is every name the client sent that did not survive, INCLUDING the
+	// unregistered ones. Union rather than partition: Removed then answers "what
+	// did the client lose" completely on its own, and Unknown annotates the
+	// subset that went for a config reason rather than a policy one. Partitioning
+	// would make Removed incomplete and oblige every reader to consult both
+	// fields to get the whole picture.
+	for _, name := range original {
+		if !slices.Contains(result.Kept, name) {
+			result.Removed = append(result.Removed, name)
+		}
+	}
+
+	// tool_choice now has to be reconciled against what actually survived.
+	// There are two independent triggers, and they cannot both fire on the same
+	// input: trigger 1 only matches the pinning object form, trigger 2 only the
+	// literal string.
+
+	// 1. Pinned to a tool that did not survive. Such a request is incoherent and
+	// providers reject it, so the client sees a 400 that looks like the gateway
+	// corrupted their request rather than a policy decision. Dropping the field
+	// falls back to the provider's default: a working request with fewer options.
+	name, pinned := r.ForcedToolName()
+	if pinned && !slices.Contains(result.Kept, name) {
+		r.ToolChoice = nil
+		result.ToolChoiceDropped = true
+	}
+
+	// 2. "required" with nothing left to satisfy it, which would compel the model
+	// to call a tool that does not exist. ForcedToolName returns ("", false) for
+	// "required" by design, so trigger 1 never fires on it.
+	//
+	// Keyed on an empty Kept rather than p.ToolsStripped(), because a tier-1
+	// request whose only offered tool was removed is just as incoherent and
+	// ToolsStripped() is false there.
+	//
+	// Decoded rather than byte-compared against `"required"`. Go strips
+	// insignificant whitespace when capturing into a RawMessage, so a byte
+	// compare does work for ordinary input — but it misses escaped spellings such
+	// as "\u0072equired", which decode to the same string. A nil ToolChoice fails
+	// to decode, so the guard is safe after trigger 1 has cleared the field.
+	if len(result.Kept) == 0 {
+		var literal string
+		if err := json.Unmarshal(r.ToolChoice, &literal); err == nil && literal == "required" {
+			r.ToolChoice = nil
+			result.ToolChoiceDropped = true
+		}
+	}
+
+	// "auto" and "none" need no code: neither is pinned and neither is
+	// "required", so both fall through untouched. That is intentional rather than
+	// lucky — "none" with zero tools is perfectly coherent.
+
+	return result
 }
