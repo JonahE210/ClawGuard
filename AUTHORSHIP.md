@@ -56,13 +56,14 @@ Tool splicing and model routing, divided the same way.
 | Component | Who |
 |---|---|
 | `PersistDemotions` rename and gating, `tool_choice` modelled on `ChatRequest` | Assisted |
-| All test files in `internal/gateway` | Assisted |
 | `ChatRequest.FilterTools` | Mine |
 | `ChatRequest.ForcedToolName` | Assisted — union shape and guards worked out together, code written by Claude |
 | `ChatRequest.UnknownTools` | Mine |
 | `ChatRequest.Splice` — tool bookkeeping, `tool_choice` trigger 1 (pinned to a stripped tool) | Mine |
 | `ChatRequest.Splice` — `Removed` set difference, `tool_choice` trigger 2 (`"required"` with nothing left) | Assisted |
-| `TOOL_VALIDATOR` recording, model routing, the `Apply` path | Assisted |
+| `TOOL_VALIDATOR` recording, model routing, the `Apply` path, the gateway wiring | Claude |
+| `LIGHTWEIGHT_MODEL` / `PERSIST_DEMOTIONS` config, migration 0003 | Claude |
+| All test files in `internal/gateway` and the phase-5 `internal/config` tests | Claude |
 
 ## Phase 4 — deliberately split
 

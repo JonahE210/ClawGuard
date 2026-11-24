@@ -16,6 +16,7 @@ func fullEnv() map[string]string {
 		EnvJWTAudience:      "openclaw-gateway",
 		EnvJWTPublicKeyPath: "/etc/openclaw/jwt.pub",
 		EnvLlamaGuardURL:    "http://localhost:8000",
+		EnvLightweightModel: "llama3.2:1b",
 	}
 }
 
@@ -103,5 +104,65 @@ func TestRequire_UnknownKeyIsReportedMissing(t *testing.T) {
 	}
 	if !strings.Contains(err.Error(), "POSTGRES_DNS") {
 		t.Errorf("error %q does not name the unrecognised variable", err)
+	}
+}
+
+// Both boolean flags are opt-in by explicit truthy value, and everything else
+// leaves them off. The direction matters in different ways: a mistyped
+// CAPTURE_RAW_CONTENT that defaulted on would start storing prompts verbatim,
+// and a mistyped PERSIST_DEMOTIONS that defaulted on would start restricting
+// real people from thresholds nobody has calibrated.
+func TestLoad_BooleanFlagsAreOptInOnly(t *testing.T) {
+	cases := []struct {
+		value string
+		want  bool
+	}{
+		{"1", true},
+		{"true", true},
+		{"TRUE", true},
+		{"yes", true},
+		{"on", true},
+		{" true ", true},
+		{"", false},
+		{"0", false},
+		{"false", false},
+		{"no", false},
+		// The ones that matter: plausible values that are not in the list.
+		{"enabled", false},
+		{"ture", false},
+		{"y", false},
+		{"2", false},
+	}
+	for _, c := range cases {
+		t.Run(c.value, func(t *testing.T) {
+			for _, key := range []string{EnvCaptureRawContent, EnvPersistDemotions} {
+				env := fullEnv()
+				env[key] = c.value
+				cfg := loadFrom(fakeGetenv(env))
+
+				got := cfg.CaptureRawContent
+				if key == EnvPersistDemotions {
+					got = cfg.PersistDemotions
+				}
+				if got != c.want {
+					t.Errorf("%s=%q gave %v, want %v", key, c.value, got, c.want)
+				}
+			}
+		})
+	}
+}
+
+// The two flags are independent. Reading one where the other was meant would
+// couple corpus capture to enforcement, which are opposite trade-offs.
+func TestLoad_BooleanFlagsDoNotAlias(t *testing.T) {
+	env := fullEnv()
+	env[EnvPersistDemotions] = "true"
+	cfg := loadFrom(fakeGetenv(env))
+
+	if !cfg.PersistDemotions {
+		t.Error("PERSIST_DEMOTIONS did not set PersistDemotions")
+	}
+	if cfg.CaptureRawContent {
+		t.Error("PERSIST_DEMOTIONS also turned on raw-content capture")
 	}
 }

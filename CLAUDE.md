@@ -10,9 +10,17 @@ request to strip tools the session may no longer use, and inspects outbound tool
 assistant text. Read `README.md` for the architecture before making design decisions.
 
 The security model (`internal/capability`), identity (`internal/auth`), session persistence
-(`internal/session`) and the proxy itself (`internal/gateway`) are built and tested. The gateway
-**forwards every request unmodified** — the capability profile is computed and logged, but no tool
-is stripped, no model rerouted and no session demoted. Enforcement lands in phases 4-6.
+(`internal/session`), inbound inspection (`internal/inspect`) and the proxy (`internal/gateway`)
+are built and tested. **Inbound enforcement is wired**: tools the effective tier disallows are
+removed before forwarding, an unregistered tool is stripped at every tier and recorded as
+`TOOL_VALIDATOR`, `tool_choice` is reconciled against what survived, and tier 2 is rerouted to
+`LIGHTWEIGHT_MODEL`.
+
+Two things are still gated. `PERSIST_DEMOTIONS` is **off by default**, so a signal-driven
+demotion is computed and logged but not written — the thresholds are placeholders until phase 7
+produces a corpus. And outbound `tool_call` interception is phase 6. Note that enforcement does
+not depend on that flag: a tier that is already true (carried forward, or an availability floor)
+is honoured regardless, which is why the flag is named for persistence rather than enforcement.
 
 A second, asynchronous service — an LLM evaluator and an on-chain anchoring worker — was inherited
 from the multi-team project this was forked from and has been removed; see
@@ -34,7 +42,9 @@ boolean. Sessions are **demoted** when risk fires. Invariants that must hold in 
   dangerous" are different claims; only the second is evidence worth remembering.
 - **`session.Store.ResetUser` is the only path that lowers a tier**, and it is an operator command
   (`cmd/reset-user`), unreachable from the request path. Without it a false positive has no remedy.
-- **Below level 2, the `tools[]` array is stripped entirely** before forwarding upstream.
+- **At level 2 and above, the `tools[]` array is omitted entirely** before forwarding upstream —
+  omitted, not sent as `[]`. `ChatRequest.MarshalJSON` drops a nil `Tools` and emits `[]` for an
+  empty one, and those are different instructions to a provider.
 - **Level 3 never contacts the upstream model** — it returns a pre-compiled static refusal.
 - **The semantic gate fails closed.** If Llama Guard 3 times out or is unreachable, demote. Failing
   open makes the guard bypassable by loading the inference service.
@@ -123,6 +133,10 @@ Getting this wrong is the most common build break.
   package directory.
 - `POSTGRES_DSN` — the application database
 - `LLAMA_GUARD_URL` — semantic gate endpoint (phase 4)
+- `LIGHTWEIGHT_MODEL` — the model tier 2 is rerouted to. **Required**: tier 2 is reachable from
+  boot through the availability floor, and there is no safe default
+- `PERSIST_DEMOTIONS` — write computed demotions to `session_states`. Off unless explicitly
+  truthy; governs persistence only, never whether an existing tier is enforced
 - `TEST_POSTGRES_DSN` — database tests; they **skip silently** without it
 - `REQUIRE_DB_TESTS` — set to any value to turn those skips into failures
 

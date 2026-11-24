@@ -103,7 +103,7 @@ the remedy for a false positive, and it is deliberately not reachable from the r
 
 ---
 
-## Inspection pipeline **[partial]** — seam built, inspectors not
+## Inspection pipeline **[built]**
 
 ### Inbound
 
@@ -128,8 +128,10 @@ make the guard trivially bypassable by inducing load on the inference service.
 The gateway acts as a reverse proxy: it receives the agent prompt *and* the tool registry. In
 modern tool calling the client re-sends the full JSON-schema `tools[]` array on every run, which
 is exactly what makes interception possible — before forwarding upstream, the gateway rewrites
-`tools[]` to contain only the tools permitted at the current level. **Below level 2, no tools are
-forwarded at all.**
+`tools[]` to contain only the tools permitted at the current level, preserving the client's order
+and each tool's JSON schema. **At level 2 and above the field is omitted entirely** — omitted
+rather than sent as `[]`, because "I am offering you no tools" and "decide without tools" are
+different instructions to a provider.
 
 This requires a mapping from concrete tool name to capability category (Shell / SQL Execute /
 Web Search / File I/O / read-only SQL / static API). That classification is a registry concern and
@@ -184,8 +186,9 @@ stops being achievable as soon as an `ALTER` is needed — see the hand-written 
 | `overseer/internal/dbtest` | **[built]** | Throwaway-schema harness for database tests |
 | `overseer/cmd/migrate` | **[built]** | Applies pending migrations; `-dry-run` gates a deploy |
 | `overseer/cmd/reset-user` | **[built]** | Clears a user's risk. The only path that lowers a tier |
-| `overseer/internal/gateway` | **[built]** | The reverse proxy: OpenAI-compatible wire types, the `Inspector` seam, tool-registry loading, tier-3 refusal |
-| `overseer/cmd/gateway` | **[built]** | Runs the proxy. Forwards unmodified — **enforcement is not wired yet** |
+| `overseer/internal/inspect` | **[built]** | Fast heuristics (regex, entropy, token spike) and the Llama Guard 3 client, concurrent under one budget; hashing and redaction |
+| `overseer/internal/gateway` | **[built]** | The reverse proxy: OpenAI-compatible wire types, inspection, tool splicing, `tool_choice` reconciliation, model routing, tier-3 refusal |
+| `overseer/cmd/gateway` | **[built]** | Runs the proxy. Inbound enforcement is wired; `PERSIST_DEMOTIONS` is off by default, and outbound interception is phase 6 |
 | Gateway, heuristics, tool splicer | **[planned]** | Not started. Nothing above is on a request path yet |
 
 ---
@@ -220,14 +223,18 @@ Loaded from `.env` (gitignored).
    cross-session carry-forward, transactional decision writes under a row lock.~~ **Done.**
 3. ~~**Gateway skeleton** — reverse proxy forwarding upstream unmodified, session loading,
    the `Inspector` seam with a stub, tool-registry loading and the tier-3 refusal.~~ **Done.**
-4. **Inbound inspection** — fast heuristics in-process **(next)**, plus a Llama Guard 3 client, both legs in
+4. ~~**Inbound inspection** — fast heuristics in-process, plus a Llama Guard 3 client, both legs in
    flight concurrently under a shared deadline. Timeout or outage applies a request-scoped floor
-   (see `capability.EffectiveTier`), never a persisted demotion. Log-only until the latency budget
-   is measured.
-5. **Tool splicing** — tool-to-category registry, request rewriting, model routing per tier,
-   tier-3 static refusal.
-6. **Outbound inspection** — `tool_call` allowlist enforced before execution, output scan, async
-   audit writer.
+   (see `capability.EffectiveTier`), never a persisted demotion.~~ **Done.** Measured on an M4 Pro:
+   heuristics 343 µs, semantic gate 70–150 ms warm against a 2 s budget. Cold start is 5 s, so the
+   client holds the model resident (`keep_alive`) and warms it at startup.
+5. ~~**Tool splicing** — tool-to-category registry, request rewriting, `tool_choice`
+   reconciliation, model routing per tier, tier-3 static refusal.~~ **Done.** The splice is ~1.4 µs
+   over an already-parsed struct and adds no round trips. Writing demotions stays behind
+   `PERSIST_DEMOTIONS` until phase 7 can calibrate the thresholds.
+6. **Outbound inspection (next)** — `tool_call` allowlist enforced before execution, output scan,
+   async audit writer. This is the backstop for tools still named in prior message history, which
+   inbound splicing cannot remove.
 7. **Evaluation** — a labelled corpus (benign / injection / harmful) and an offline scoring
    script. The thresholds are arbitrary until something measures the false-positive rate, and
    since a demotion restricts a real user, that is the number that decides whether this is usable.

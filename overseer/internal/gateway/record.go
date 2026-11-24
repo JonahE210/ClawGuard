@@ -104,3 +104,58 @@ func llamaGuardCode(sig capability.Signal) string {
 func redactFor(content string, capture bool, retention time.Duration) inspect.Redacted {
 	return inspect.Redact(content, capture, retention, time.Now())
 }
+
+// toolValidatorViolations records tool names the registry could not classify.
+//
+// One row per name, so "which tools are missing from the registry" is a query
+// rather than a metadata scan. They share the request's content fingerprint
+// with every other row from the same turn, because the finding is about this
+// request; what makes them distinct is the name, which goes in Metadata.
+//
+// Unknown tools only. A known tool removed because the tier disallows it is the
+// system working as designed and needs no violation row — the splice is already
+// logged. An unknown tool is a registry that has fallen behind the agent, it is
+// stripped at every tier including Full, and without a row it presents as a
+// model that mysteriously stopped using a tool.
+//
+// Note the direction: INBOUND. The same source serves phase 6's outbound
+// tool_call interception, and direction is what tells the two apart.
+func toolValidatorViolations(
+	result SpliceResult,
+	redacted inspect.Redacted,
+	decision capability.Decision,
+	storedTier capability.Tier,
+	persisted bool,
+	capture bool,
+) []session.Violation {
+	if len(result.Unknown) == 0 {
+		return nil
+	}
+
+	out := make([]session.Violation, 0, len(result.Unknown))
+	for _, name := range result.Unknown {
+		v := session.Violation{
+			Direction:      session.Inbound,
+			Source:         capability.SourceToolValidator,
+			ContentSHA256:  redacted.SHA256,
+			ContentPreview: redacted.Preview,
+		}
+		if capture {
+			v.RawContent = redacted.Raw
+			v.RawContentExpiresAt = redacted.ExpiresAt
+		}
+		meta := map[string]any{
+			"tool":          name,
+			"reason":        "not in tool registry",
+			"stripped_at":   storedTier.String(),
+			"proposed_from": storedTier.String(),
+			"proposed_to":   decision.To.String(),
+			"persisted":     persisted,
+		}
+		if b, err := json.Marshal(meta); err == nil {
+			v.Metadata = b
+		}
+		out = append(out, v)
+	}
+	return out
+}

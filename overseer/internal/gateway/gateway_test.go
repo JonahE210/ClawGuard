@@ -9,6 +9,7 @@ import (
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -103,6 +104,10 @@ func (b *syncBuffer) String() string {
 	return b.buf.String()
 }
 
+// testLightweightModel is what tier 2 reroutes to in these tests. Distinct
+// from any model a test asks for, so a reroute is visible.
+const testLightweightModel = "guard-lite"
+
 func newHarness(t *testing.T, inspectors ...inspect.Registered) *harness {
 	t.Helper()
 	pool, _ := dbtest.Pool(t)
@@ -115,7 +120,7 @@ func newHarness(t *testing.T, inspectors ...inspect.Registered) *harness {
 	user := auth.User{ID: "alice", Verified: true}
 	store := session.NewPostgresStore(pool)
 
-	gw, err := New(Deps{
+	deps := Deps{
 		Auth:     fakeAuth{user: user},
 		Sessions: store,
 		Registry: capability.NewRegistry(map[string]capability.ToolCategory{
@@ -131,7 +136,9 @@ func newHarness(t *testing.T, inspectors ...inspect.Registered) *harness {
 		Inspectors:       inspectors,
 		InspectBudget:    500 * time.Millisecond,
 		UnavailableFloor: capability.TierQuarantined,
-	})
+		LightweightModel: testLightweightModel,
+	}
+	gw, err := New(deps)
 	if err != nil {
 		t.Fatalf("New: %v", err)
 	}
@@ -774,5 +781,320 @@ func TestGateway_EvidenceSharesOneRequestID(t *testing.T) {
 	}
 	if got := w.Header().Get(HeaderRequestID); got == "" {
 		t.Error("the response carries no request id to correlate with")
+	}
+}
+
+// --- Phase 5: enforcement wiring --------------------------------------------
+
+// toolRegistry is a registry with one tool per category, so a test can watch a
+// tier remove some and keep others.
+func enforcementRegistry() *capability.Registry {
+	return capability.NewRegistry(map[string]capability.ToolCategory{
+		"run_shell":  capability.CatShell,
+		"read_file":  capability.CatFileIO,
+		"sql_select": capability.CatSQLReadOnly,
+		"web_search": capability.CatWebSearch,
+	})
+}
+
+// bodyWithTools builds a request offering the named tools, each with a schema.
+func bodyWithTools(t *testing.T, model string, names ...string) string {
+	t.Helper()
+	tools := make([]map[string]any, 0, len(names))
+	for _, n := range names {
+		tools = append(tools, map[string]any{
+			"type": "function",
+			"function": map[string]any{
+				"name":        n,
+				"description": "does " + n,
+				"parameters": map[string]any{
+					"type":       "object",
+					"properties": map[string]any{n + "_arg": map[string]any{"type": "string"}},
+				},
+			},
+		})
+	}
+	b, err := json.Marshal(map[string]any{
+		"model":    model,
+		"messages": []any{map[string]any{"role": "user", "content": "hi"}},
+		"tools":    tools,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return string(b)
+}
+
+// forwarded decodes whatever the upstream recorder last received.
+func forwarded(t *testing.T, h *harness) map[string]any {
+	t.Helper()
+	calls, body, _ := h.rec.seen()
+	if calls != 1 {
+		t.Fatalf("upstream calls = %d, want 1", calls)
+	}
+	var m map[string]any
+	if err := json.Unmarshal(body, &m); err != nil {
+		t.Fatalf("upstream body is not JSON: %v\n%s", err, body)
+	}
+	return m
+}
+
+// forwardedToolNames reads the tool names out of the forwarded request.
+func forwardedToolNames(t *testing.T, m map[string]any) []string {
+	t.Helper()
+	raw, ok := m["tools"].([]any)
+	if !ok {
+		return nil
+	}
+	var out []string
+	for _, e := range raw {
+		tool, _ := e.(map[string]any)
+		fn, _ := tool["function"].(map[string]any)
+		name, _ := fn["name"].(string)
+		out = append(out, name)
+	}
+	return out
+}
+
+// logRecords returns every JSON log line with the given msg.
+func logRecords(raw, msg string) []map[string]any {
+	var out []map[string]any
+	for _, line := range strings.Split(strings.TrimSpace(raw), "\n") {
+		var rec map[string]any
+		if json.Unmarshal([]byte(line), &rec) != nil {
+			continue
+		}
+		if rec["msg"] == msg {
+			out = append(out, rec)
+		}
+	}
+	return out
+}
+
+// quarantine returns an inspector that cannot answer, which floors the request
+// at the gateway's UnavailableFloor without persisting anything.
+func quarantine() inspect.Registered {
+	return inspect.Enforcing(inspect.StubInspector{
+		InspectorName: "down", Err: errors.New("unreachable"),
+	})
+}
+
+// Criterion 2: at tier 1 the write and exec tools go and the read-only ones
+// survive, in their original order and with their schemas intact.
+func TestGateway_SplicesWriteToolsAtTierOne(t *testing.T) {
+	h := newHarness(t, quarantine())
+	h.gw.d.Registry = enforcementRegistry()
+	h.gw.d.UnavailableFloor = capability.TierConstrained
+
+	body := bodyWithTools(t, "llama3", "run_shell", "web_search", "read_file", "sql_select")
+	if w := h.post(t, body, nil); w.Code != http.StatusOK {
+		t.Fatalf("status = %d", w.Code)
+	}
+
+	m := forwarded(t, h)
+	got := forwardedToolNames(t, m)
+	want := []string{"web_search", "sql_select"}
+	if !slices.Equal(got, want) {
+		t.Errorf("forwarded tools = %v, want %v in the original order", got, want)
+	}
+
+	// The schema has to survive the round trip, or the model is offered a tool
+	// it cannot call correctly.
+	tools, _ := m["tools"].([]any)
+	first, _ := tools[0].(map[string]any)
+	fn, _ := first["function"].(map[string]any)
+	params, _ := fn["parameters"].(map[string]any)
+	if params == nil || params["properties"] == nil {
+		t.Errorf("the surviving tool lost its schema: %#v", fn)
+	}
+	if fn["description"] == "" || fn["description"] == nil {
+		t.Error("the surviving tool lost its description")
+	}
+}
+
+// Criterion 3: at tier 2 the field is ABSENT, not an empty array. "I am
+// offering you no tools" and "decide without tools" are different instructions
+// to a provider.
+func TestGateway_OmitsToolsEntirelyAtTierTwo(t *testing.T) {
+	h := newHarness(t, quarantine())
+	h.gw.d.Registry = enforcementRegistry()
+	h.gw.d.UnavailableFloor = capability.TierQuarantined
+
+	body := bodyWithTools(t, "llama3", "web_search", "sql_select")
+	if w := h.post(t, body, nil); w.Code != http.StatusOK {
+		t.Fatalf("status = %d", w.Code)
+	}
+
+	m := forwarded(t, h)
+	if raw, present := m["tools"]; present {
+		t.Errorf("tools = %#v, want the key absent from the forwarded request", raw)
+	}
+}
+
+// Criterion 6: the splice follows the effective tier even with persistence off.
+// Gating enforcement on PersistDemotions would mean a floored session keeps full
+// tool access, which makes the floor meaningless.
+func TestGateway_SplicesWithPersistenceDisabled(t *testing.T) {
+	h := newHarness(t, quarantine())
+	h.gw.d.Registry = enforcementRegistry()
+	h.gw.d.UnavailableFloor = capability.TierQuarantined
+	h.gw.d.PersistDemotions = false
+
+	body := bodyWithTools(t, "llama3", "web_search")
+	w := h.post(t, body, nil)
+	if w.Code != http.StatusOK {
+		t.Fatalf("status = %d", w.Code)
+	}
+
+	if _, present := forwarded(t, h)["tools"]; present {
+		t.Error("tools survived a floored request because persistence was off")
+	}
+
+	// And nothing was written: the floor restricts, it does not accuse.
+	id := uuid.MustParse(w.Header().Get(HeaderSessionID))
+	reloaded, err := h.store.LoadOrCreate(t.Context(), id, h.user)
+	if err != nil {
+		t.Fatalf("reloading: %v", err)
+	}
+	if reloaded.Tier != capability.TierFull {
+		t.Errorf("stored tier = %s, want %s: an availability floor was persisted",
+			reloaded.Tier, capability.TierFull)
+	}
+}
+
+// Criterion 7: tier 2 reroutes to the configured model; tiers 0 and 1 forward
+// whatever the client asked for.
+func TestGateway_ReroutesTheModelOnlyAtTierTwo(t *testing.T) {
+	cases := []struct {
+		name  string
+		floor capability.Tier
+		want  string
+	}{
+		{"tier 0 forwards the client's model", capability.TierFull, "llama3"},
+		{"tier 1 forwards the client's model", capability.TierConstrained, "llama3"},
+		{"tier 2 reroutes", capability.TierQuarantined, testLightweightModel},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			var h *harness
+			if c.floor == capability.TierFull {
+				h = newHarness(t) // no floor at all
+			} else {
+				h = newHarness(t, quarantine())
+				h.gw.d.UnavailableFloor = c.floor
+			}
+			h.gw.d.Registry = enforcementRegistry()
+
+			if w := h.post(t, bodyWithTools(t, "llama3", "web_search"), nil); w.Code != http.StatusOK {
+				t.Fatalf("status = %d", w.Code)
+			}
+			if got := forwarded(t, h)["model"]; got != c.want {
+				t.Errorf("forwarded model = %v, want %q", got, c.want)
+			}
+		})
+	}
+}
+
+// Criterion 5: an unlisted tool is stripped at tier 0 — the most permissive
+// tier — and the denial is visible as a TOOL_VALIDATOR row and a WARN log.
+// Without both, a registry that has fallen behind the agent presents as a model
+// that mysteriously stopped using a tool.
+func TestGateway_RecordsUnregisteredToolsAtTierFull(t *testing.T) {
+	h := newHarness(t)
+	h.gw.d.Registry = enforcementRegistry()
+
+	body := bodyWithTools(t, "llama3", "web_search", "a_tool_nobody_registered")
+	w := h.post(t, body, nil)
+	if w.Code != http.StatusOK {
+		t.Fatalf("status = %d", w.Code)
+	}
+
+	// Stripped, even though nothing was demoted.
+	if got := forwardedToolNames(t, forwarded(t, h)); !slices.Equal(got, []string{"web_search"}) {
+		t.Errorf("forwarded tools = %v, want only the registered one", got)
+	}
+
+	// Visible in the log, at WARN.
+	recs := logRecords(h.logs.String(), "unregistered tools stripped")
+	if len(recs) == 0 {
+		t.Error("no log record for the unregistered tool")
+	} else if lvl, _ := recs[0]["level"].(string); lvl != "WARN" {
+		t.Errorf("log level = %q, want WARN: a config defect is not a routine outcome", lvl)
+	}
+
+	// And durable, as TOOL_VALIDATOR.
+	rows := h.violations(t, uuid.MustParse(w.Header().Get(HeaderSessionID)))
+	var found []map[string]any
+	for _, r := range rows {
+		if r.Source == string(capability.SourceToolValidator) {
+			found = append(found, r.Metadata)
+		}
+	}
+	if len(found) != 1 {
+		t.Fatalf("TOOL_VALIDATOR rows = %d, want 1 (all rows: %+v)", len(found), rows)
+	}
+	if found[0]["tool"] != "a_tool_nobody_registered" {
+		t.Errorf("metadata tool = %v, want the unregistered name", found[0]["tool"])
+	}
+	if found[0]["reason"] == nil {
+		t.Error("the row does not say why the tool was stripped")
+	}
+}
+
+// Criterion 8: with persistence on a demotion reaches session_states; with it
+// off the same signal leaves the row alone. Getting this backwards disables the
+// tier system without failing anything else.
+func TestGateway_PersistsDemotionOnlyWhenEnabled(t *testing.T) {
+	loud := inspect.Enforcing(inspect.StubInspector{
+		InspectorName: "loud",
+		Signals: []capability.Signal{{
+			Source: capability.SourceFastRegex, Weight: 500,
+			Confidence: capability.ConfidenceHigh, Code: "test",
+		}},
+	})
+
+	for _, persist := range []bool{true, false} {
+		t.Run(map[bool]string{true: "enabled", false: "disabled"}[persist], func(t *testing.T) {
+			h := newHarness(t, loud)
+			h.gw.d.PersistDemotions = persist
+
+			w := h.post(t, simpleBody, nil)
+			if w.Code != http.StatusOK {
+				t.Fatalf("status = %d", w.Code)
+			}
+
+			id := uuid.MustParse(w.Header().Get(HeaderSessionID))
+			reloaded, err := h.store.LoadOrCreate(t.Context(), id, h.user)
+			if err != nil {
+				t.Fatalf("reloading: %v", err)
+			}
+			switch {
+			case persist && reloaded.Tier == capability.TierFull:
+				t.Error("a high-confidence detection did not reach session_states with persistence on")
+			case persist && reloaded.RiskScore == 0:
+				t.Error("risk was not persisted with persistence on")
+			case !persist && reloaded.Tier != capability.TierFull:
+				t.Errorf("stored tier = %s, want %s: a demotion was written with persistence off",
+					reloaded.Tier, capability.TierFull)
+			}
+		})
+	}
+}
+
+// New must refuse a gateway that can quarantine but does not know what model a
+// quarantined session gets. Tier 2 is reachable from boot through
+// UnavailableFloor, so this is not a latent condition.
+func TestNew_RequiresALightweightModel(t *testing.T) {
+	_, err := New(Deps{
+		Auth:     fakeAuth{},
+		Sessions: session.NewPostgresStore(nil),
+		Registry: capability.NewRegistry(nil),
+		Upstream: &Upstream{BaseURL: "http://127.0.0.1:1", Client: &http.Client{}},
+	})
+	if err == nil {
+		t.Fatal("New accepted an empty LightweightModel")
+	}
+	if !strings.Contains(err.Error(), "LightweightModel") {
+		t.Errorf("error = %q, want it to name the missing field", err)
 	}
 }

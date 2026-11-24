@@ -132,9 +132,17 @@ func run(log *slog.Logger) error {
 
 		// Detection ships before enforcement. The thresholds are placeholders
 		// until an evaluation corpus can say what the false-positive rate is,
-		// and a false positive restricts a real person. Decisions are computed
-		// and logged; nothing is persisted or acted on.
-		PersistDemotions: false,
+		// and a false positive restricts a real person. Off by default, so
+		// decisions are computed and logged but not written.
+		//
+		// What this does NOT gate: the splice. An already-restricted session —
+		// carried forward, or floored because an inspector is down — has its
+		// tools stripped either way.
+		PersistDemotions: cfg.PersistDemotions,
+
+		// Serves tier 2. Required by config.RequiredForGateway, so an empty
+		// value fails at boot with the variable named rather than here.
+		LightweightModel: cfg.LightweightModel,
 
 		// Off unless explicitly enabled. Capture stores prompts verbatim and
 		// writes a row per inspector per request, which is the right trade only

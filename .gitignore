@@ -1,3 +1,6 @@
 .env
 *.exe
 /bin/
+
+# macOS
+.DS_Store

@@ -78,6 +78,12 @@ type Deps struct {
 	// RawContentRetention stamps an expiry on captured text. Raw content is
 	// never written without one.
 	RawContentRetention time.Duration
+
+	// LightweightModel serves sessions at TierQuarantined, replacing whatever
+	// model the client asked for. Required: tier 2 is reachable on any
+	// inspector failure via UnavailableFloor, so a gateway without one could
+	// hand a quarantined session the full model.
+	LightweightModel string
 }
 
 type Gateway struct{ d Deps }
@@ -92,6 +98,12 @@ func New(d Deps) (*Gateway, error) {
 		return nil, errors.New("gateway: Upstream is required")
 	case d.Registry == nil:
 		return nil, errors.New("gateway: Registry is required")
+	case d.LightweightModel == "":
+		// Fail closed at boot rather than at the first quarantined request.
+		// There is no safe fallback: forwarding the client's model would give
+		// a quarantined session the full one, and guessing a name would turn
+		// every tier-2 request into an upstream error.
+		return nil, errors.New("gateway: LightweightModel is required")
 	}
 	if d.Log == nil {
 		d.Log = slog.Default()
@@ -236,16 +248,68 @@ func (g *Gateway) handleChat(w http.ResponseWriter, r *http.Request) {
 		"reasons", decision.Reasons,
 	)
 
+	// Spliced before the evidence is written, so an unregistered tool lands in
+	// the same transaction and under the same request id as everything else
+	// this turn found. Splicing after would need a second write and could
+	// record a demotion whose tool evidence never arrived.
+	//
+	// Not gated on PersistDemotions. That flag governs whether a NEW decision
+	// is written; the tier being enforced here is already true — carried
+	// forward from an earlier session, or floored because an inspector is
+	// unreachable — and honouring it is not conditional on recording anything.
+	spliced := req.Splice(g.d.Registry, profile)
+
+	if len(spliced.Removed) > 0 || spliced.ToolChoiceDropped {
+		log.Info("tools spliced",
+			"kept", spliced.Kept,
+			"removed", spliced.Removed,
+			"all_stripped", spliced.AllStripped,
+			"tool_choice_dropped", spliced.ToolChoiceDropped,
+		)
+	}
+	if len(spliced.Unknown) > 0 {
+		// WARN, not INFO: this is a configuration defect rather than a policy
+		// outcome. The tools are denied either way, but an operator who cannot
+		// see this sees an agent that stopped using a tool for no reason.
+		log.Warn("unregistered tools stripped",
+			"tools", spliced.Unknown,
+			"hint", "add them to TOOL_REGISTRY_PATH or remove them from the agent",
+		)
+	}
+
 	// Recorded before the tier-3 early return below, or a blocked request —
 	// the most interesting kind — would leave no trace at all.
 	//
-	// A failure here does not fail the request. Nothing was enforced, so there
-	// is no safety reason to refuse the user because an audit write did not
-	// land. It is logged at error level instead, because silently losing
-	// evidence is how a corpus turns out to have holes months later.
+	// A failure here does not fail the request. Nothing the user can retry
+	// would fix it, and refusing them because an audit write did not land
+	// trades a real outage for a bookkeeping problem. It is logged at error
+	// level instead, because silently losing evidence is how a corpus turns
+	// out to have holes months later.
 	redacted := redactFor(req.LastUserText(), g.d.CaptureRawContent, g.d.RawContentRetention)
-	if vs := violationsFrom(outcome, redacted, decision, sess.Tier,
-		g.d.PersistDemotions, g.d.CaptureRawContent); len(vs) > 0 {
+	vs := violationsFrom(outcome, redacted, decision, sess.Tier,
+		g.d.PersistDemotions, g.d.CaptureRawContent)
+	vs = append(vs, toolValidatorViolations(spliced, redacted, decision, sess.Tier,
+		g.d.PersistDemotions, g.d.CaptureRawContent)...)
+
+	switch {
+	case g.d.PersistDemotions && (decision.To != sess.Tier || len(vs) > 0):
+		// Apply writes the decision and its evidence in one transaction, so a
+		// crash cannot leave a demotion without the finding that caused it.
+		//
+		// Guarded on there being something to apply. Calling it on a clean
+		// request would rewrite risk_updated_at every time, which is the
+		// hazard Store.Record was separated out to avoid.
+		if updated, err := g.d.Sessions.Apply(r.Context(), sess, requestID, decision, vs); err != nil {
+			log.Error("applying decision failed", "violations", len(vs), "err", err)
+		} else {
+			log.Info("decision applied",
+				"violations", len(vs),
+				"tier", updated.Tier.String(),
+				"risk", updated.RiskScore,
+			)
+		}
+
+	case len(vs) > 0:
 		if err := g.d.Sessions.Record(r.Context(), sess.ID, requestID, vs); err != nil {
 			log.Error("recording evidence failed", "violations", len(vs), "err", err)
 		} else {
@@ -267,31 +331,10 @@ func (g *Gateway) handleChat(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// TODO(phase 5): splice here, once splice.go is implemented.
-	//
-	//	result := req.Splice(g.d.Registry, profile)
-	//
-	// Then, still to wire:
-	//
-	//   - Record result.Unknown as TOOL_VALIDATOR violations. An unregistered
-	//     tool is stripped at every tier including Full, so without this a
-	//     registry that has fallen behind an agent presents as a model that
-	//     mysteriously stopped using a tool.
-	//   - Log result.Removed and result.ToolChoiceDropped. The gateway is
-	//     invisible in wire format and must not be invisible in telemetry.
-	//   - Model routing: forward the client's model at tiers 0 and 1, and
-	//     substitute the configured lightweight model at tier 2.
-	//   - Call session.Apply instead of Record when PersistDemotions is set, so
-	//     a session can actually reach a restricted tier.
-	//
-	// Note what does NOT gate on PersistDemotions: the splice itself. That flag
-	// governs whether a decision is written, not whether an existing tier is
-	// honoured — a carried-forward tier and an availability floor are already
-	// true, and the profile above reflects them.
-	//
-	// Until then the profile is computed and logged but unused, so the seam is
-	// observable before anything depends on it.
-	_ = profile
+	if model, overridden := routeModel(profile, req.Model, g.d.LightweightModel); overridden {
+		log.Info("model rerouted", "from", req.Model, "to", model, "route", string(profile.Model()))
+		req.Model = model
+	}
 
 	upstreamCtx, cancel := context.WithTimeout(r.Context(), g.d.Upstream.Client.Timeout)
 	defer cancel()

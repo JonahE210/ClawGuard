@@ -33,6 +33,15 @@ const (
 	EnvLlamaGuardURL    = "LLAMA_GUARD_URL"
 	EnvLlamaGuardModel  = "LLAMA_GUARD_MODEL"
 
+	// EnvLightweightModel is the model a quarantined session is rerouted to.
+	//
+	// Required for the gateway rather than defaulted, because there is no
+	// value that is safe to guess. A default that happened to name a
+	// non-existent model would turn every tier-2 request into an upstream
+	// error, and defaulting to the client's model would silently hand a
+	// quarantined session the full one.
+	EnvLightweightModel = "LIGHTWEIGHT_MODEL"
+
 	// Durations are parsed rather than stored as strings, so they are absent
 	// from fields() and from the requirement sets: both have defaults.
 	EnvInspectTimeout  = "INSPECT_TIMEOUT"
@@ -43,6 +52,14 @@ const (
 	// there is a corpus to label.
 	EnvCaptureRawContent   = "CAPTURE_RAW_CONTENT"
 	EnvRawContentRetention = "RAW_CONTENT_RETENTION"
+
+	// EnvPersistDemotions turns a computed demotion into a written one.
+	//
+	// Off by default, and parsed the same way as CAPTURE_RAW_CONTENT: only an
+	// explicit truthy value counts, so a typo cannot start restricting real
+	// people on the strength of thresholds nobody has calibrated. It governs
+	// persistence only — an already-restricted session is enforced either way.
+	EnvPersistDemotions = "PERSIST_DEMOTIONS"
 )
 
 // Defaults.
@@ -76,6 +93,13 @@ var (
 		EnvJWTIssuer,
 		EnvJWTAudience,
 		EnvJWTPublicKeyPath,
+
+		// Added in phase 5. Tier 2 is reachable the moment this process
+		// starts, without PERSIST_DEMOTIONS and without any demotion ever
+		// being written: UnavailableFloor quarantines a request whenever an
+		// inspector cannot answer. So the reroute target is needed from boot,
+		// not from whenever thresholds get calibrated.
+		EnvLightweightModel,
 	}
 
 	// RequiredForInspection is additionally required once the semantic gate is
@@ -129,6 +153,14 @@ type Config struct {
 	// RawContentRetention is how long captured text survives. Nothing writes
 	// raw content without stamping an expiry from this.
 	RawContentRetention time.Duration
+
+	// LightweightModel serves sessions at TierQuarantined. Tiers 0 and 1
+	// forward whatever the client asked for; tier 3 never reaches upstream.
+	LightweightModel string
+
+	// PersistDemotions writes a signal-driven demotion to session_states.
+	// See EnvPersistDemotions — this is persistence, not enforcement.
+	PersistDemotions bool
 }
 
 // getenv is swappable so tests can supply an environment without mutating the
@@ -193,6 +225,7 @@ func (c *Config) fields() map[string]*string {
 		EnvJWTPublicKeyPath: &c.JWTPublicKeyPath,
 		EnvLlamaGuardURL:    &c.LlamaGuardURL,
 		EnvLlamaGuardModel:  &c.LlamaGuardModel,
+		EnvLightweightModel: &c.LightweightModel,
 	}
 }
 
@@ -219,6 +252,12 @@ func loadFrom(get getenv) Config {
 	switch strings.ToLower(strings.TrimSpace(get(EnvCaptureRawContent))) {
 	case "1", "true", "yes", "on":
 		c.CaptureRawContent = true
+	}
+	// Same treatment, and for a stronger reason: a mistyped value here would
+	// start writing demotions from uncalibrated thresholds.
+	switch strings.ToLower(strings.TrimSpace(get(EnvPersistDemotions))) {
+	case "1", "true", "yes", "on":
+		c.PersistDemotions = true
 	}
 	if c.ListenAddr == "" {
 		c.ListenAddr = defaultListenAddr
