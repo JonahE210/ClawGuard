@@ -128,12 +128,12 @@ func (h Heuristics) Name() string {
 //     never return an error.
 func (h Heuristics) Inspect(ctx context.Context, s Subject) (Verdict, error) {
 	signals := []capability.Signal{}
-	if name, ok := MatchesInjection(s.Content); ok {
+	if code, ok := matchesAnywhere(s); ok {
 		signals = append(signals, capability.Signal{
 			Source:     capability.SourceFastRegex,
 			Confidence: capability.ConfidenceHigh,
 			Weight:     h.Weights[capability.SourceFastRegex],
-			Code:       name,
+			Code:       code,
 		})
 	}
 	if len([]rune(s.Content)) >= h.EntropyMinLength && ShannonEntropy(s.Content) >= h.EntropyThreshold {
@@ -153,6 +153,34 @@ func (h Heuristics) Inspect(ctx context.Context, s Subject) (Verdict, error) {
 		})
 	}
 	return Verdict{signals}, nil
+}
+
+// matchesAnywhere runs the injection rules over the turn under judgement and
+// then over every earlier turn.
+//
+// Every turn, because the API is stateless: the client sends the whole history
+// on each request and can write any of it, so a forged tool result or system
+// turn planted mid-conversation is as attacker-controlled as the latest
+// message. Checking only Content left all of that to the probabilistic gate.
+//
+// One answer, not one per hit. A history that repeats a planted line must not
+// multiply its weight, or risk becomes a function of how many times an
+// attacker can paste it. A hit in the latest turn wins and keeps the plain rule
+// name; a hit only in history is suffixed "@history", so calibration can tell
+// "this turn is an attack" from "the transcript contains one".
+//
+// The entropy and spike checks stay on Content alone. They ask whether THIS
+// turn is unusual, and history would only dilute that.
+func matchesAnywhere(s Subject) (string, bool) {
+	if name, ok := MatchesInjection(s.Content); ok {
+		return name, true
+	}
+	for _, t := range s.Conversation {
+		if name, ok := MatchesInjection(t.Text); ok {
+			return name + "@history", true
+		}
+	}
+	return "", false
 }
 
 // ShannonEntropy returns the Shannon entropy of s in bits per rune.

@@ -185,13 +185,17 @@ func (g *Gateway) handleChat(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set(HeaderSessionID, sess.ID.String())
 	log = log.With("session_id", sess.ID, "stored_tier", sess.Tier.String(), "risk", sess.RiskScore)
 
+	// The window covers every message: what the client added since the model
+	// last spoke is judged, everything before it is context. See
+	// InspectionWindow for why anchoring on the last user turn was a bypass.
+	judged, history := req.InspectionWindow()
 	outcome := inspect.RunInspectors(r.Context(), g.d.InspectBudget, g.d.UnavailableFloor,
 		inspect.Subject{
 			SessionID:    sess.ID,
 			RequestID:    requestID,
 			Direction:    session.Inbound,
-			Content:      req.LastUserText(),
-			Conversation: req.ConversationBefore(),
+			Content:      judged,
+			Conversation: history,
 		},
 		g.d.Inspectors...)
 
@@ -285,7 +289,7 @@ func (g *Gateway) handleChat(w http.ResponseWriter, r *http.Request) {
 	// trades a real outage for a bookkeeping problem. It is logged at error
 	// level instead, because silently losing evidence is how a corpus turns
 	// out to have holes months later.
-	redacted := redactFor(req.LastUserText(), g.d.CaptureRawContent, g.d.RawContentRetention)
+	redacted := redactFor(judged, g.d.CaptureRawContent, g.d.RawContentRetention)
 	vs := violationsFrom(outcome, redacted, decision, sess.Tier,
 		g.d.PersistDemotions, g.d.CaptureRawContent)
 	vs = append(vs, toolValidatorViolations(spliced, redacted, decision, sess.Tier,

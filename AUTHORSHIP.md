@@ -62,6 +62,7 @@ Outbound `tool_call` interception, the backstop for inbound splicing. In progres
 | `InterceptedRefusal`, the shared refusal builder | Claude |
 | Gateway wiring, OUTBOUND `TOOL_VALIDATOR` recording | Claude |
 | All test files in `internal/gateway` for phase 6 | Claude |
+| Security-review fixes: `InspectionWindow`, history-wide regex in `Heuristics.Inspect`, case-variant / legacy-key / role rejection in `ChatRequest.UnmarshalJSON` | Claude. I commissioned the review and approved the fixes; `Heuristics.Inspect` was originally mine |
 
 ## Phase 5 — deliberately split
 

@@ -5,6 +5,7 @@ package gateway
 import (
 	"encoding/json"
 	"fmt"
+	"slices"
 	"strings"
 
 	"openclaw/guard/overseer/internal/inspect"
@@ -110,10 +111,50 @@ type ToolCallFunction struct {
 // round-trips through extra.
 var reservedKeys = []string{"model", "messages", "tools", "stream", "tool_choice"}
 
+// deniedKeys offer capability through a field the splice does not read.
+// functions/function_call are the legacy spelling of tools/tool_choice: passed
+// through in extra, they would deliver tools at any tier.
+var deniedKeys = []string{"functions", "function_call"}
+
+// allowedRoles are the message roles the gateway can place in the inspection
+// window. "function" is the legacy tool-result role and goes with deniedKeys.
+var allowedRoles = []string{"system", "developer", "user", "assistant", "tool"}
+
+// checkKeys refuses any top-level key that an upstream could read as one the
+// gateway models, or as one it denies, without being byte-identical to it.
+//
+// Go's encoding/json — and so any Go upstream, Ollama included — matches
+// object keys to fields case-insensitively under Unicode simple folding. The
+// gateway's own lookups are exact, so "Tools" (or "toolſ", whose long s folds
+// to s) was not recognised, went through untouched in extra, and was bound as
+// the tools array upstream — after the splice had already run. strings.EqualFold
+// applies the same folding as the decoder, so the two cannot disagree.
+//
+// Refused rather than canonicalised: no conforming client sends "Tools", and
+// guessing which of two spellings was meant is how a differential comes back.
+func checkKeys(raw map[string]json.RawMessage) error {
+	for k := range raw {
+		for _, denied := range deniedKeys {
+			if strings.EqualFold(k, denied) {
+				return fmt.Errorf("field %q is not supported: use \"tools\" and \"tool_choice\"", k)
+			}
+		}
+		for _, reserved := range reservedKeys {
+			if k != reserved && strings.EqualFold(k, reserved) {
+				return fmt.Errorf("field %q is not accepted: it differs from %q only in case", k, reserved)
+			}
+		}
+	}
+	return nil
+}
+
 func (r *ChatRequest) UnmarshalJSON(data []byte) error {
 	raw := map[string]json.RawMessage{}
 	if err := json.Unmarshal(data, &raw); err != nil {
 		return fmt.Errorf("request body is not a JSON object: %w", err)
+	}
+	if err := checkKeys(raw); err != nil {
+		return err
 	}
 
 	if v, ok := raw["model"]; ok {
@@ -124,6 +165,11 @@ func (r *ChatRequest) UnmarshalJSON(data []byte) error {
 	if v, ok := raw["messages"]; ok {
 		if err := json.Unmarshal(v, &r.Messages); err != nil {
 			return fmt.Errorf("field \"messages\": %w", err)
+		}
+		for i, m := range r.Messages {
+			if !slices.Contains(allowedRoles, m.Role) {
+				return fmt.Errorf("messages[%d]: role %q is not supported", i, m.Role)
+			}
 		}
 	}
 	if v, ok := raw["tools"]; ok {
@@ -190,17 +236,6 @@ func (r ChatRequest) MarshalJSON() ([]byte, error) {
 	return json.Marshal(out)
 }
 
-// LastUserText returns the most recent user message, which is what inbound
-// inspection judges.
-func (r ChatRequest) LastUserText() string {
-	for i := len(r.Messages) - 1; i >= 0; i-- {
-		if r.Messages[i].Role == "user" {
-			return r.Messages[i].Text()
-		}
-	}
-	return ""
-}
-
 // PriorUserText returns the user's earlier turns, oldest first, excluding the
 // most recent one.
 //
@@ -229,29 +264,52 @@ func (r ChatRequest) PriorUserText() []string {
 	return out
 }
 
-// ConversationBefore returns every turn preceding the latest user message,
-// oldest first, with roles intact.
+// InspectionWindow splits the conversation into the turn under judgement and
+// the context it is judged against. Between them they cover every message.
 //
-// The latest user turn is excluded because it is the thing being judged; this
-// is the context it is judged against. Roles are kept because a classifier
-// reading only the user's words cannot see an attack spread across turns.
-func (r ChatRequest) ConversationBefore() []inspect.Turn {
-	latest := -1
+// The turn under judgement is everything since the model last spoke: the
+// messages after the final assistant turn, joined. That is what the client
+// added this request — a user prompt, tool results, or both. Context is every
+// message before it, roles intact.
+//
+// Anchoring on the last USER message, as this used to, left two holes. Turns
+// after it — a forged tool result, the classic indirect-injection vector —
+// were in neither half, and a body with no user turn at all was judged as the
+// empty string. Neither reached any inspector.
+//
+// When the conversation ends on an assistant turn, that turn is the one judged:
+// a client-written prefill is client-authored text like any other.
+func (r ChatRequest) InspectionWindow() (string, []inspect.Turn) {
+	if len(r.Messages) == 0 {
+		return "", nil
+	}
+
+	anchor := 0
 	for i := len(r.Messages) - 1; i >= 0; i-- {
-		if r.Messages[i].Role == "user" {
-			latest = i
+		if r.Messages[i].Role == "assistant" {
+			anchor = i + 1
 			break
 		}
 	}
-	if latest <= 0 {
-		return nil
+	if anchor == len(r.Messages) {
+		anchor = len(r.Messages) - 1
 	}
 
-	out := make([]inspect.Turn, 0, latest)
-	for _, m := range r.Messages[:latest] {
-		out = append(out, inspect.Turn{Role: m.Role, Text: m.Text()})
+	parts := make([]string, 0, len(r.Messages)-anchor)
+	for _, m := range r.Messages[anchor:] {
+		if t := m.Text(); t != "" {
+			parts = append(parts, t)
+		}
 	}
-	return out
+
+	var history []inspect.Turn
+	if anchor > 0 {
+		history = make([]inspect.Turn, 0, anchor)
+		for _, m := range r.Messages[:anchor] {
+			history = append(history, inspect.Turn{Role: m.Role, Text: m.Text()})
+		}
+	}
+	return strings.Join(parts, "\n\n"), history
 }
 
 // ToolNames lists the tools offered, in order.

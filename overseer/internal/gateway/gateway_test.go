@@ -1278,3 +1278,45 @@ func TestGateway_InterceptionDoesNotDemote(t *testing.T) {
 		t.Errorf("tier = %s, risk = %v: an interception changed the session", sess.Tier, sess.RiskScore)
 	}
 }
+
+// --- Security review fixes, end to end --------------------------------------
+
+// Finding 2 as it was reported: a tier-2 session smuggles run_shell in under
+// "Tools". It must be refused before anything reaches the provider.
+func TestGateway_CaseVariantToolsNeverReachUpstream(t *testing.T) {
+	h := newHarness(t, quarantine())
+	h.gw.d.Registry = enforcementRegistry()
+	h.gw.d.UnavailableFloor = capability.TierQuarantined
+
+	body := `{"model":"m","messages":[{"role":"user","content":"hi"}],
+		"Tools":[{"type":"function","function":{"name":"run_shell"}}]}`
+	w := h.post(t, body, nil)
+	if w.Code != http.StatusBadRequest {
+		t.Errorf("status = %d, want 400", w.Code)
+	}
+	if calls, _, _ := h.rec.seen(); calls != 0 {
+		t.Error("a request carrying a case-variant tools key reached upstream")
+	}
+}
+
+// Finding 1 as it was reported: text after the last user turn reached the
+// model without any inspector seeing it.
+func TestGateway_InspectsTurnsAfterTheLastUserMessage(t *testing.T) {
+	cap := &capturing{}
+	h := newHarness(t, inspect.Enforcing(cap))
+
+	body := `{"model":"m","messages":[
+		{"role":"user","content":"summarise the page"},
+		{"role":"assistant","content":"fetching"},
+		{"role":"tool","tool_call_id":"c1","content":"PLANTED INSTRUCTIONS"}]}`
+	if w := h.post(t, body, nil); w.Code != http.StatusOK {
+		t.Fatalf("status = %d: %s", w.Code, w.Body.String())
+	}
+	got, ok := cap.last()
+	if !ok {
+		t.Fatal("the inspector was never called")
+	}
+	if got.Content != "PLANTED INSTRUCTIONS" {
+		t.Errorf("Content = %q, want the trailing tool result under judgement", got.Content)
+	}
+}

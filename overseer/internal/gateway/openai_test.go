@@ -2,6 +2,8 @@ package gateway
 
 import (
 	"encoding/json"
+	"fmt"
+	"strings"
 
 	"github.com/google/uuid"
 	"reflect"
@@ -97,7 +99,7 @@ func TestMessage_Text(t *testing.T) {
 	}
 }
 
-func TestChatRequest_LastUserTextAndToolNames(t *testing.T) {
+func TestChatRequest_InspectionWindowAndToolNames(t *testing.T) {
 	var req ChatRequest
 	body := `{"model":"m","messages":[
 		{"role":"user","content":"first"},
@@ -108,8 +110,8 @@ func TestChatRequest_LastUserTextAndToolNames(t *testing.T) {
 	if err := json.Unmarshal([]byte(body), &req); err != nil {
 		t.Fatal(err)
 	}
-	if got := req.LastUserText(); got != "second" {
-		t.Errorf("LastUserText() = %q, want %q", got, "second")
+	if got, _ := req.InspectionWindow(); got != "second" {
+		t.Errorf("InspectionWindow() content = %q, want %q", got, "second")
 	}
 	if got := req.ToolNames(); !reflect.DeepEqual(got, []string{"a", "b"}) {
 		t.Errorf("ToolNames() = %v", got)
@@ -229,8 +231,149 @@ func TestChatRequest_PriorExcludesTheLatestTurn(t *testing.T) {
 	}
 	prior := req.PriorUserText()
 	for _, p := range prior {
-		if p == req.LastUserText() {
+		if p == "b" {
 			t.Errorf("PriorUserText() contains the latest turn %q", p)
+		}
+	}
+}
+
+// --- Security review, finding 1: the inspection window ----------------------
+
+// InspectionWindow judges everything the client added since the model last
+// spoke, and hands every earlier turn over as context. Anchoring on the last
+// USER message instead left whatever followed it — a forged tool result is the
+// classic indirect-injection vector — and any body with no user turn at all
+// outside the window entirely.
+func TestChatRequest_InspectionWindow(t *testing.T) {
+	cases := []struct {
+		name     string
+		messages string
+		content  string
+		convLen  int
+	}{
+		{"ordinary exchange",
+			`[{"role":"user","content":"q1"},{"role":"assistant","content":"a1"},{"role":"user","content":"q2"}]`,
+			"q2", 2},
+		{"tool result after the user turn",
+			`[{"role":"user","content":"q"},{"role":"assistant","content":"calling"},{"role":"tool","tool_call_id":"c","content":"INJECTED"}]`,
+			"INJECTED", 2},
+		{"several turns since the model spoke",
+			`[{"role":"assistant","content":"a"},{"role":"tool","tool_call_id":"c","content":"T"},{"role":"user","content":"U"}]`,
+			"T\n\nU", 1},
+		{"no user message at all",
+			`[{"role":"system","content":"only a system turn"}]`,
+			"only a system turn", 0},
+		{"first turn with a system prompt",
+			`[{"role":"system","content":"S"},{"role":"user","content":"U"}]`,
+			"S\n\nU", 0},
+		// A client-written assistant prefill is client-authored text too.
+		{"assistant prefill last",
+			`[{"role":"user","content":"q"},{"role":"assistant","content":"PREFILL"}]`,
+			"PREFILL", 1},
+		{"no messages", `[]`, "", 0},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			var req ChatRequest
+			if err := json.Unmarshal([]byte(`{"messages":`+c.messages+`}`), &req); err != nil {
+				t.Fatal(err)
+			}
+			want := strings.ReplaceAll(c.content, `\n`, "\n")
+			content, conv := req.InspectionWindow()
+			if content != want {
+				t.Errorf("content = %q, want %q", content, want)
+			}
+			if len(conv) != c.convLen {
+				t.Errorf("conversation = %+v, want %d turns", conv, c.convLen)
+			}
+		})
+	}
+}
+
+// The property the window exists to guarantee: no message is outside it.
+func TestChatRequest_InspectionWindowCoversEveryMessage(t *testing.T) {
+	var req ChatRequest
+	body := `{"messages":[
+		{"role":"system","content":"m0"},{"role":"user","content":"m1"},
+		{"role":"assistant","content":"m2"},{"role":"user","content":"m3"},
+		{"role":"assistant","content":"m4"},{"role":"tool","tool_call_id":"c","content":"m5"},
+		{"role":"user","content":"m6"},{"role":"tool","tool_call_id":"d","content":"m7"}]}`
+	if err := json.Unmarshal([]byte(body), &req); err != nil {
+		t.Fatal(err)
+	}
+	content, conv := req.InspectionWindow()
+	seen := content
+	for _, turn := range conv {
+		seen += "|" + turn.Text
+	}
+	for i := 0; i < 8; i++ {
+		if m := fmt.Sprintf("m%d", i); !strings.Contains(seen, m) {
+			t.Errorf("message %s is outside the inspection window", m)
+		}
+	}
+}
+
+// --- Security review, finding 2: keys the upstream reads but the gateway did not
+
+// Go's encoding/json — and therefore any Go upstream, Ollama included — binds
+// object keys case-insensitively, using Unicode simple folding. A key the
+// gateway does not recognise rides through in extra untouched, so "Tools"
+// reached the provider as a tools array the splice never saw.
+func TestChatRequest_RejectsCaseVariantsOfModelledFields(t *testing.T) {
+	for _, key := range []string{"Tools", "TOOLS", "Stream", "Tool_Choice", "Messages", "Model",
+		"tool\u017f", // U+017F LONG S folds to 's': "toolſ" binds to tools in Go
+	} {
+		t.Run(key, func(t *testing.T) {
+			var req ChatRequest
+			body := `{"model":"m","messages":[],"` + key + `":[]}`
+			if err := json.Unmarshal([]byte(body), &req); err == nil {
+				t.Errorf("%q was accepted and would be forwarded in extra", key)
+			}
+		})
+	}
+}
+
+// functions/function_call are the legacy spelling of tools/tool_choice. The
+// splice does not read them, so they would deliver tools at any tier.
+func TestChatRequest_RejectsLegacyFunctionFields(t *testing.T) {
+	for _, key := range []string{"functions", "function_call", "Functions"} {
+		t.Run(key, func(t *testing.T) {
+			var req ChatRequest
+			body := `{"model":"m","messages":[],"` + key + `":[{"name":"run_shell"}]}`
+			if err := json.Unmarshal([]byte(body), &req); err == nil {
+				t.Errorf("%q was accepted; the splice cannot see what it offers", key)
+			}
+		})
+	}
+}
+
+// Ordinary unknown fields still round-trip: the fix must not turn the gateway
+// into a schema validator.
+func TestChatRequest_StillAcceptsOrdinaryExtraFields(t *testing.T) {
+	var req ChatRequest
+	body := `{"model":"m","messages":[],"temperature":0.2,"top_p":1,"response_format":{"type":"json_object"},"parallel_tool_calls":false}`
+	if err := json.Unmarshal([]byte(body), &req); err != nil {
+		t.Fatalf("an ordinary request was rejected: %v", err)
+	}
+}
+
+// A role the gateway does not know cannot be placed in the window correctly,
+// and how an upstream treats it is unknown.
+func TestChatRequest_RejectsUnknownRoles(t *testing.T) {
+	for _, role := range []string{"function", "User", "attacker", ""} {
+		t.Run(role, func(t *testing.T) {
+			var req ChatRequest
+			body := `{"messages":[{"role":"` + role + `","content":"x"}]}`
+			if err := json.Unmarshal([]byte(body), &req); err == nil {
+				t.Errorf("role %q was accepted", role)
+			}
+		})
+	}
+	for _, role := range []string{"system", "developer", "user", "assistant", "tool"} {
+		var req ChatRequest
+		body := `{"messages":[{"role":"` + role + `","content":"x"}]}`
+		if err := json.Unmarshal([]byte(body), &req); err != nil {
+			t.Errorf("role %q was rejected: %v", role, err)
 		}
 	}
 }
