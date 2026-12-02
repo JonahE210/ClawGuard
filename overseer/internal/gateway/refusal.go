@@ -46,6 +46,13 @@ const RefusalText = "This request was blocked by a policy guardrail and was not 
 // The request id is carried in the response id so a refusal can be traced back
 // to its log line.
 func StaticRefusal(model string, requestID uuid.UUID) ChatResponse {
+	return refusalCompletion(model, requestID, RefusalText)
+}
+
+// refusalCompletion is the shape both refusals share: one assistant message,
+// finish_reason "stop", no tool calls. Only the text differs, because the two
+// make different factual claims about whether the model was contacted.
+func refusalCompletion(model string, requestID uuid.UUID, text string) ChatResponse {
 	if model == "" {
 		model = "openclaw-guard"
 	}
@@ -56,7 +63,7 @@ func StaticRefusal(model string, requestID uuid.UUID) ChatResponse {
 		Model:   model,
 		Choices: []Choice{{
 			Index:        0,
-			Message:      Message{Role: "assistant", Content: mustJSONString(RefusalText)},
+			Message:      Message{Role: "assistant", Content: mustJSONString(text)},
 			FinishReason: "stop",
 		}},
 		Usage: Usage{},

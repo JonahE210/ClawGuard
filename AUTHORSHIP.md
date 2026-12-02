@@ -49,6 +49,20 @@ What that actually involved, stated plainly so it is neither inflated nor erased
   review and correction: `auth.JWTAuthenticator.WhoIs` and
   `session.PostgresStore.LoadOrCreate`. Both took several iterations.
 
+## Phase 6 — deliberately split
+
+Outbound `tool_call` interception, the backstop for inbound splicing. In progress.
+
+| Component | Who |
+|---|---|
+| Phase-6 architecture: status (not content type) decides relay, per-choice `finish_reason` check, whole-response withholding | Assisted — decided together, I chose the `finish_reason` backstop over modelling legacy `function_call` |
+| `ChatResponse.ToolCalls` | Mine |
+| `ChatResponse.CheckToolCalls` | Mine |
+| `inspectableResponse` — the fail-closed policy | Claude, against tests we specified together |
+| `InterceptedRefusal`, the shared refusal builder | Claude |
+| Gateway wiring, OUTBOUND `TOOL_VALIDATOR` recording | Claude |
+| All test files in `internal/gateway` for phase 6 | Claude |
+
 ## Phase 5 — deliberately split
 
 Tool splicing and model routing, divided the same way.

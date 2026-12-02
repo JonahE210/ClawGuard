@@ -2,6 +2,7 @@ package gateway
 
 import (
 	"encoding/json"
+	"slices"
 	"time"
 
 	"openclaw/guard/overseer/internal/capability"
@@ -156,6 +157,70 @@ func toolValidatorViolations(
 			v.Metadata = b
 		}
 		out = append(out, v)
+	}
+	return out
+}
+
+// outboundViolations records a response the gateway withheld.
+//
+// OUTBOUND TOOL_VALIDATOR, the same source as the inbound unknown-tool rows;
+// direction is what tells "the registry fell behind the agent" from "the model
+// called something it may not". One row per disallowed name, for the same
+// reason as inbound: which tools get intercepted should be a query.
+//
+// An unreadable response gets one row with no tool name, because there is no
+// name to give — that is the whole problem with it.
+//
+// The fingerprint is of the upstream body, not the user's prompt: the thing
+// being recorded is what the model said. No proposed_from/proposed_to, because
+// nothing outbound proposes a tier change.
+func outboundViolations(
+	checked OutboundResult,
+	readErr error,
+	upstreamStatus int,
+	redacted inspect.Redacted,
+	effective capability.Tier,
+	capture bool,
+) []session.Violation {
+	row := func(meta map[string]any) session.Violation {
+		v := session.Violation{
+			Direction:      session.Outbound,
+			Source:         capability.SourceToolValidator,
+			ContentSHA256:  redacted.SHA256,
+			ContentPreview: redacted.Preview,
+		}
+		if capture {
+			v.RawContent = redacted.Raw
+			v.RawContentExpiresAt = redacted.ExpiresAt
+		}
+		meta["enforced_at"] = effective.String()
+		meta["intercepted"] = true
+		if b, err := json.Marshal(meta); err == nil {
+			v.Metadata = b
+		}
+		return v
+	}
+
+	if readErr != nil {
+		return []session.Violation{row(map[string]any{
+			"reason":          "unreadable upstream response",
+			"error":           readErr.Error(),
+			"upstream_status": upstreamStatus,
+		})}
+	}
+
+	out := make([]session.Violation, 0, len(checked.Disallowed))
+	for _, name := range checked.Disallowed {
+		reason := "not permitted at this tier"
+		unknown := slices.Contains(checked.Unknown, name)
+		if unknown {
+			reason = "not in tool registry"
+		}
+		out = append(out, row(map[string]any{
+			"tool":    name,
+			"reason":  reason,
+			"unknown": unknown,
+		}))
 	}
 	return out
 }

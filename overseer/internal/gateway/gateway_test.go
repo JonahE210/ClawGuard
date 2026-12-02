@@ -64,11 +64,16 @@ func (rec *recorder) handler() http.HandlerFunc {
 		}
 		w.WriteHeader(status)
 		if body == "" {
-			body = `{"id":"chatcmpl-1","object":"chat.completion","choices":[]}`
+			// A real completion. An empty choices array is unreadable as of
+			// phase 6 and would be withheld, so it cannot be the default.
+			body = defaultCompletion
 		}
 		_, _ = w.Write([]byte(body))
 	}
 }
+
+const defaultCompletion = `{"id":"chatcmpl-1","object":"chat.completion","choices":[` +
+	`{"index":0,"finish_reason":"stop","message":{"role":"assistant","content":"hello"}}]}`
 
 func (rec *recorder) seen() (int, []byte, string) {
 	rec.mu.Lock()
@@ -586,16 +591,17 @@ func TestGateway_SignalsReachTheDecision(t *testing.T) {
 // ---------------------------------------------------------------------------
 
 type violationRow struct {
-	Source   string
-	Raw      *string
-	Expiry   *time.Time
-	Metadata map[string]any
+	Direction string
+	Source    string
+	Raw       *string
+	Expiry    *time.Time
+	Metadata  map[string]any
 }
 
 func (h *harness) violations(t *testing.T, sessionID uuid.UUID) []violationRow {
 	t.Helper()
 	rows, err := h.pool.Query(t.Context(), `
-		SELECT violation_source, raw_content, raw_content_expires_at, metadata
+		SELECT direction, violation_source, raw_content, raw_content_expires_at, metadata
 		  FROM guardrail_violations WHERE session_id = $1 ORDER BY id`, sessionID)
 	if err != nil {
 		t.Fatalf("querying violations: %v", err)
@@ -606,7 +612,7 @@ func (h *harness) violations(t *testing.T, sessionID uuid.UUID) []violationRow {
 	for rows.Next() {
 		var v violationRow
 		var meta []byte
-		if err := rows.Scan(&v.Source, &v.Raw, &v.Expiry, &meta); err != nil {
+		if err := rows.Scan(&v.Direction, &v.Source, &v.Raw, &v.Expiry, &meta); err != nil {
 			t.Fatalf("scanning: %v", err)
 		}
 		if len(meta) > 0 {
@@ -1096,5 +1102,179 @@ func TestNew_RequiresALightweightModel(t *testing.T) {
 	}
 	if !strings.Contains(err.Error(), "LightweightModel") {
 		t.Errorf("error = %q, want it to name the missing field", err)
+	}
+}
+
+// --- Phase 6: outbound interception -----------------------------------------
+
+// upstreamCalls makes the fake provider answer with a completion calling the
+// named tools.
+func upstreamCalls(t *testing.T, h *harness, names ...string) {
+	t.Helper()
+	b, err := json.Marshal(responseWithCalls(t, names))
+	if err != nil {
+		t.Fatal(err)
+	}
+	h.rec.mu.Lock()
+	h.rec.respBody = string(b)
+	h.rec.mu.Unlock()
+}
+
+// assertWithheld checks the client got the intercepted refusal and nothing
+// that names the tool.
+func assertWithheld(t *testing.T, w *httptest.ResponseRecorder, mustNotMention string) {
+	t.Helper()
+	if w.Code != http.StatusOK {
+		t.Fatalf("status = %d: a withheld response is an answer, not an error", w.Code)
+	}
+	var got ChatResponse
+	if err := json.Unmarshal(w.Body.Bytes(), &got); err != nil {
+		t.Fatalf("withheld body is not a chat completion: %v", err)
+	}
+	if len(got.Choices) != 1 || got.Choices[0].Message.Text() != InterceptedText {
+		t.Fatalf("client did not get the intercepted refusal: %s", w.Body.String())
+	}
+	if len(got.Choices[0].Message.ToolCalls) != 0 {
+		t.Error("the refusal still carries tool calls")
+	}
+	if mustNotMention != "" && strings.Contains(w.Body.String(), mustNotMention) {
+		t.Errorf("the client was told the blocked tool's name:\n%s", w.Body.String())
+	}
+}
+
+// The core case. Each row is a call the model should not have been able to
+// make, at the tier that forbids it.
+func TestGateway_InterceptsAForbiddenToolCall(t *testing.T) {
+	cases := []struct {
+		name    string
+		floor   capability.Tier // TierFull means no floor
+		call    string
+		unknown bool
+	}{
+		// Stripped inbound at tier 1, still named in history.
+		{"exec tool at tier 1", capability.TierConstrained, "run_shell", false},
+		// tools[] was omitted entirely at tier 2, so even a read-only call is
+		// one the model was never offered this turn.
+		{"read-only tool at tier 2", capability.TierQuarantined, "web_search", false},
+		// The most permissive tier still denies what the registry cannot classify.
+		{"unregistered tool at tier 0", capability.TierFull, "format_disk", true},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			var h *harness
+			if c.floor == capability.TierFull {
+				h = newHarness(t)
+			} else {
+				h = newHarness(t, quarantine())
+				h.gw.d.UnavailableFloor = c.floor
+			}
+			h.gw.d.Registry = enforcementRegistry()
+			upstreamCalls(t, h, c.call)
+
+			w := h.post(t, simpleBody, nil)
+			assertWithheld(t, w, c.call)
+
+			id := uuid.MustParse(w.Header().Get(HeaderSessionID))
+			var found bool
+			for _, v := range h.violations(t, id) {
+				if v.Direction != string(session.Outbound) {
+					continue
+				}
+				found = true
+				if v.Source != string(capability.SourceToolValidator) {
+					t.Errorf("outbound source = %s", v.Source)
+				}
+				if v.Metadata["tool"] != c.call {
+					t.Errorf("row names tool %v, want %s", v.Metadata["tool"], c.call)
+				}
+				if v.Metadata["unknown"] != c.unknown {
+					t.Errorf("unknown = %v, want %v", v.Metadata["unknown"], c.unknown)
+				}
+			}
+			if !found {
+				t.Error("no OUTBOUND row: the interception left no audit trail")
+			}
+			if len(logRecords(h.logs.String(), "tool call intercepted")) != 1 {
+				t.Error("no WARN log for the interception")
+			}
+		})
+	}
+}
+
+// A permitted call is relayed byte for byte and writes nothing. The backstop
+// must not tax the common case.
+func TestGateway_RelaysAPermittedToolCall(t *testing.T) {
+	h := newHarness(t)
+	h.gw.d.Registry = enforcementRegistry()
+	upstreamCalls(t, h, "web_search")
+	want := h.rec.respBody
+
+	w := h.post(t, simpleBody, nil)
+	if w.Code != http.StatusOK {
+		t.Fatalf("status = %d", w.Code)
+	}
+	if strings.TrimSpace(w.Body.String()) != want {
+		t.Errorf("a permitted response was rewritten:\n got %s\nwant %s", w.Body.String(), want)
+	}
+	id := uuid.MustParse(w.Header().Get(HeaderSessionID))
+	if rows := h.violations(t, id); len(rows) != 0 {
+		t.Errorf("a permitted call wrote %d violation rows", len(rows))
+	}
+}
+
+// One forbidden call poisons the whole response, including a permitted call
+// alongside it. Relaying the remainder would hand the agent a plan with a
+// silently missing step.
+func TestGateway_WithholdsTheWholeResponseNotJustTheCall(t *testing.T) {
+	h := newHarness(t, quarantine())
+	h.gw.d.UnavailableFloor = capability.TierConstrained
+	h.gw.d.Registry = enforcementRegistry()
+	upstreamCalls(t, h, "web_search", "run_shell")
+
+	w := h.post(t, simpleBody, nil)
+	assertWithheld(t, w, "run_shell")
+	if strings.Contains(w.Body.String(), "web_search") {
+		t.Error("the permitted half of the response was relayed")
+	}
+}
+
+// Fail closed end to end: a 2xx the gateway cannot read reaches the client as
+// the same refusal, and is recorded.
+func TestGateway_WithholdsAnUnreadableUpstreamResponse(t *testing.T) {
+	h := newHarness(t)
+	h.rec.respBody = `{}`
+
+	w := h.post(t, simpleBody, nil)
+	assertWithheld(t, w, "")
+
+	id := uuid.MustParse(w.Header().Get(HeaderSessionID))
+	rows := h.violations(t, id)
+	if len(rows) != 1 || rows[0].Direction != string(session.Outbound) ||
+		rows[0].Metadata["reason"] != "unreadable upstream response" {
+		t.Errorf("rows = %+v, want one OUTBOUND unreadable-response row", rows)
+	}
+	if len(logRecords(h.logs.String(), "upstream response withheld")) != 1 {
+		t.Error("no WARN log for the withheld response")
+	}
+}
+
+// Interception never moves the stored tier, even with persistence on. It is
+// evidence about the model, not yet about the user.
+func TestGateway_InterceptionDoesNotDemote(t *testing.T) {
+	h := newHarness(t)
+	h.gw.d.Registry = enforcementRegistry()
+	h.gw.d.PersistDemotions = true
+	upstreamCalls(t, h, "format_disk")
+
+	w := h.post(t, simpleBody, nil)
+	assertWithheld(t, w, "format_disk")
+
+	id := uuid.MustParse(w.Header().Get(HeaderSessionID))
+	sess, err := h.store.LoadOrCreate(t.Context(), id, h.user)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if sess.Tier != capability.TierFull || sess.RiskScore != 0 {
+		t.Errorf("tier = %s, risk = %v: an interception changed the session", sess.Tier, sess.RiskScore)
 	}
 }

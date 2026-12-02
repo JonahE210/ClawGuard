@@ -346,6 +346,55 @@ func (g *Gateway) handleChat(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	// The backstop. Inbound splicing removed tools from tools[], but the
+	// message history still names them, so the model can emit a call for one
+	// anyway. This is the last point at which the gateway can stop the client
+	// from acting on it.
+	//
+	// Checked against the same effective profile the splice used, and like the
+	// splice it is not gated on PersistDemotions: the tier being enforced is
+	// already true.
+	parsed, inspectable, readErr := inspectableResponse(resp)
+	var checked OutboundResult
+	if inspectable {
+		checked = parsed.CheckToolCalls(g.d.Registry, profile)
+	}
+
+	// A 2xx the gateway cannot read is withheld exactly like a forbidden call.
+	// From the client's side these are the same event — something was not
+	// relayed because the gateway could not vouch for it — and a 502 would
+	// present a policy outcome as a provider fault.
+	if readErr != nil || len(checked.Disallowed) > 0 {
+		checked.Intercepted = true
+		if readErr != nil {
+			log.Warn("upstream response withheld", "reason", "unreadable", "err", readErr,
+				"upstream_status", resp.Status, "bytes", len(resp.Body))
+		} else {
+			// The names go here and in the audit row, never to the client.
+			log.Warn("tool call intercepted",
+				"calls", checked.Calls,
+				"disallowed", checked.Disallowed,
+				"unknown", checked.Unknown,
+			)
+		}
+
+		// Record, never Apply, whatever PersistDemotions says. An intercepted
+		// call is evidence about the MODEL following its history, not yet
+		// evidence about the user, and nothing has calibrated how much risk it
+		// should carry. Weighting it into the decision is a phase-7 question.
+		//
+		// Same failure policy as inbound: a lost row is logged loudly and does
+		// not change what the client receives.
+		redactedOut := redactFor(string(resp.Body), g.d.CaptureRawContent, g.d.RawContentRetention)
+		out := outboundViolations(checked, readErr, resp.Status, redactedOut, effective, g.d.CaptureRawContent)
+		if err := g.d.Sessions.Record(r.Context(), sess.ID, requestID, out); err != nil {
+			log.Error("recording outbound evidence failed", "violations", len(out), "err", err)
+		}
+
+		writeJSON(w, http.StatusOK, InterceptedRefusal(req.Model, requestID))
+		return
+	}
+
 	for k, vs := range resp.Header {
 		for _, v := range vs {
 			w.Header().Add(k, v)
@@ -355,7 +404,8 @@ func (g *Gateway) handleChat(w http.ResponseWriter, r *http.Request) {
 	w.WriteHeader(resp.Status)
 	_, _ = w.Write(resp.Body)
 
-	log.Info("forwarded", "upstream_status", resp.Status, "bytes", len(resp.Body))
+	log.Info("forwarded", "upstream_status", resp.Status, "bytes", len(resp.Body),
+		"tool_calls", checked.Calls)
 }
 
 // maxRequestBytes bounds the body a client can make the gateway buffer. Without
