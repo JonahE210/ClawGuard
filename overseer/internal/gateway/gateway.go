@@ -6,6 +6,7 @@ import (
 	"errors"
 	"log/slog"
 	"net/http"
+	"sync"
 	"time"
 
 	"github.com/google/uuid"
@@ -43,7 +44,13 @@ type Deps struct {
 	Inspectors []inspect.Registered
 
 	// InspectBudget covers the whole inspection phase, not each inspector.
+	// The outbound scan gets the same budget.
 	InspectBudget time.Duration
+
+	// OutboundScanLimit caps concurrent outbound scans; a response arriving
+	// while every slot is busy is relayed unscanned and the skip is logged.
+	// Zero means the default of 4. See scanOutbound for why it is bounded.
+	OutboundScanLimit int
 
 	// UnavailableFloor is applied when an inspector cannot answer. It restricts
 	// the request in hand and is never persisted.
@@ -86,7 +93,15 @@ type Deps struct {
 	LightweightModel string
 }
 
-type Gateway struct{ d Deps }
+type Gateway struct {
+	d Deps
+
+	// scans tracks outbound scans still running after their response was
+	// sent, so Drain can wait for them on shutdown. slots bounds how many run
+	// at once; see scanOutbound.
+	scans sync.WaitGroup
+	slots chan struct{}
+}
 
 func New(d Deps) (*Gateway, error) {
 	switch {
@@ -111,6 +126,9 @@ func New(d Deps) (*Gateway, error) {
 	if d.InspectBudget <= 0 {
 		d.InspectBudget = 2 * time.Second
 	}
+	if d.OutboundScanLimit <= 0 {
+		d.OutboundScanLimit = 4
+	}
 	if d.Policy.Thresholds == (capability.Thresholds{}) {
 		// A zero Policy puts every threshold at zero, so TierFor returns
 		// TierBlocked for any score at all and every request is refused. That
@@ -121,7 +139,7 @@ func New(d Deps) (*Gateway, error) {
 		// Fail closed: an unset floor must not mean "no restriction".
 		d.UnavailableFloor = capability.TierQuarantined
 	}
-	return &Gateway{d: d}, nil
+	return &Gateway{d: d, slots: make(chan struct{}, d.OutboundScanLimit)}, nil
 }
 
 func (g *Gateway) Handler() http.Handler {
@@ -185,13 +203,17 @@ func (g *Gateway) handleChat(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set(HeaderSessionID, sess.ID.String())
 	log = log.With("session_id", sess.ID, "stored_tier", sess.Tier.String(), "risk", sess.RiskScore)
 
+	// The window covers every message: what the client added since the model
+	// last spoke is judged, everything before it is context. See
+	// InspectionWindow for why anchoring on the last user turn was a bypass.
+	judged, history := req.InspectionWindow()
 	outcome := inspect.RunInspectors(r.Context(), g.d.InspectBudget, g.d.UnavailableFloor,
 		inspect.Subject{
 			SessionID:    sess.ID,
 			RequestID:    requestID,
 			Direction:    session.Inbound,
-			Content:      req.LastUserText(),
-			Conversation: req.ConversationBefore(),
+			Content:      judged,
+			Conversation: history,
 		},
 		g.d.Inspectors...)
 
@@ -285,9 +307,9 @@ func (g *Gateway) handleChat(w http.ResponseWriter, r *http.Request) {
 	// trades a real outage for a bookkeeping problem. It is logged at error
 	// level instead, because silently losing evidence is how a corpus turns
 	// out to have holes months later.
-	redacted := redactFor(req.LastUserText(), g.d.CaptureRawContent, g.d.RawContentRetention)
-	vs := violationsFrom(outcome, redacted, decision, sess.Tier,
-		g.d.PersistDemotions, g.d.CaptureRawContent)
+	redacted := redactFor(judged, g.d.CaptureRawContent, g.d.RawContentRetention)
+	vs := violationsFrom(outcome, redacted, session.Inbound, g.d.CaptureRawContent,
+		proposedChange(decision, sess.Tier, g.d.PersistDemotions))
 	vs = append(vs, toolValidatorViolations(spliced, redacted, decision, sess.Tier,
 		g.d.PersistDemotions, g.d.CaptureRawContent)...)
 
@@ -346,6 +368,55 @@ func (g *Gateway) handleChat(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	// The backstop. Inbound splicing removed tools from tools[], but the
+	// message history still names them, so the model can emit a call for one
+	// anyway. This is the last point at which the gateway can stop the client
+	// from acting on it.
+	//
+	// Checked against the same effective profile the splice used, and like the
+	// splice it is not gated on PersistDemotions: the tier being enforced is
+	// already true.
+	parsed, inspectable, readErr := inspectableResponse(resp)
+	var checked OutboundResult
+	if inspectable {
+		checked = parsed.CheckToolCalls(g.d.Registry, profile)
+	}
+
+	// A 2xx the gateway cannot read is withheld exactly like a forbidden call.
+	// From the client's side these are the same event — something was not
+	// relayed because the gateway could not vouch for it — and a 502 would
+	// present a policy outcome as a provider fault.
+	if readErr != nil || len(checked.Disallowed) > 0 {
+		checked.Intercepted = true
+		if readErr != nil {
+			log.Warn("upstream response withheld", "reason", "unreadable", "err", readErr,
+				"upstream_status", resp.Status, "bytes", len(resp.Body))
+		} else {
+			// The names go here and in the audit row, never to the client.
+			log.Warn("tool call intercepted",
+				"calls", checked.Calls,
+				"disallowed", checked.Disallowed,
+				"unknown", checked.Unknown,
+			)
+		}
+
+		// Record, never Apply, whatever PersistDemotions says. An intercepted
+		// call is evidence about the MODEL following its history, not yet
+		// evidence about the user, and nothing has calibrated how much risk it
+		// should carry. Weighting it into the decision is a phase-7 question.
+		//
+		// Same failure policy as inbound: a lost row is logged loudly and does
+		// not change what the client receives.
+		redactedOut := redactFor(string(resp.Body), g.d.CaptureRawContent, g.d.RawContentRetention)
+		out := outboundViolations(checked, readErr, resp.Status, redactedOut, effective, g.d.CaptureRawContent)
+		if err := g.d.Sessions.Record(r.Context(), sess.ID, requestID, out); err != nil {
+			log.Error("recording outbound evidence failed", "violations", len(out), "err", err)
+		}
+
+		writeJSON(w, http.StatusOK, InterceptedRefusal(req.Model, requestID))
+		return
+	}
+
 	for k, vs := range resp.Header {
 		for _, v := range vs {
 			w.Header().Add(k, v)
@@ -355,7 +426,14 @@ func (g *Gateway) handleChat(w http.ResponseWriter, r *http.Request) {
 	w.WriteHeader(resp.Status)
 	_, _ = w.Write(resp.Body)
 
-	log.Info("forwarded", "upstream_status", resp.Status, "bytes", len(resp.Body))
+	log.Info("forwarded", "upstream_status", resp.Status, "bytes", len(resp.Body),
+		"tool_calls", checked.Calls)
+
+	// After the response is written, never before: the scan is evidence
+	// only, so it has no business costing the client latency.
+	if inspectable {
+		g.scanOutbound(log, sess.ID, requestID, req.Turns(), parsed.AssistantText())
+	}
 }
 
 // maxRequestBytes bounds the body a client can make the gateway buffer. Without

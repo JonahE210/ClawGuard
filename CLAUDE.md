@@ -16,9 +16,14 @@ removed before forwarding, an unregistered tool is stripped at every tier and re
 `TOOL_VALIDATOR`, `tool_choice` is reconciled against what survived, and tier 2 is rerouted to
 `LIGHTWEIGHT_MODEL`.
 
-Two things are still gated. `PERSIST_DEMOTIONS` is **off by default**, so a signal-driven
+**Outbound enforcement is wired** (phase 6): every `tool_call` in an upstream 2xx is checked
+against the same effective profile, and a forbidden call — or a 2xx the gateway cannot read — is
+withheld and replaced by `InterceptedRefusal`. The assistant's text is then scanned in the
+background as evidence only.
+
+One thing is still gated. `PERSIST_DEMOTIONS` is **off by default**, so a signal-driven
 demotion is computed and logged but not written — the thresholds are placeholders until phase 7
-produces a corpus. And outbound `tool_call` interception is phase 6. Note that enforcement does
+produces a corpus. Note that enforcement does
 not depend on that flag: a tier that is already true (carried forward, or an availability floor)
 is honoured regardless, which is why the flag is named for persistence rather than enforcement.
 
@@ -48,6 +53,15 @@ boolean. Sessions are **demoted** when risk fires. Invariants that must hold in 
 - **Level 3 never contacts the upstream model** — it returns a pre-compiled static refusal.
 - **The semantic gate fails closed.** If Llama Guard 3 times out or is unreachable, demote. Failing
   open makes the guard bypassable by loading the inference service.
+- **Deterministic checks enforce; probabilistic checks observe.** The tool allowlist withholds a
+  response. The outbound text scan never does: it runs after the response, every inspector in
+  shadow, never feeding the decision or the floor, and capped so it cannot starve the inbound gate.
+- **Unreadable fails closed outbound too.** The status code decides whether to relay, never the
+  content type. A 2xx with no choices, or a `finish_reason` claiming a call no choice carries, is
+  withheld.
+- **Every message is inside the inspection window.** `InspectionWindow` judges what the client
+  added since the model last spoke and passes everything earlier as context. Do not re-anchor it
+  on the last user turn — that was a bypass.
 - **Outbound `tool_call` checking is not redundant with inbound splicing.** Message history still
   references stripped tools, so the model can emit calls for them. It is the backstop.
 

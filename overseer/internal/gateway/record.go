@@ -2,6 +2,7 @@ package gateway
 
 import (
 	"encoding/json"
+	"slices"
 	"time"
 
 	"openclaw/guard/overseer/internal/capability"
@@ -21,19 +22,22 @@ import (
 // cannot be computed from positives alone, so the negatives have to exist; but
 // writing a row per inspector per request forever is a permanent cost for a
 // bounded exercise.
+//
+// Both directions use it. Inbound passes the proposed tier change as extra, so
+// shadow mode records the counterfactual; outbound passes nil, because nothing
+// outbound proposes one.
 func violationsFrom(
 	outcome inspect.Outcome,
 	redacted inspect.Redacted,
-	decision capability.Decision,
-	storedTier capability.Tier,
-	persisted bool,
+	dir session.Direction,
 	capture bool,
+	extra map[string]any,
 ) []session.Violation {
 	var out []session.Violation
 
 	base := func(src capability.Source, meta map[string]any) session.Violation {
 		v := session.Violation{
-			Direction:      session.Inbound,
+			Direction:      dir,
 			Source:         src,
 			ContentSHA256:  redacted.SHA256,
 			ContentPreview: redacted.Preview,
@@ -42,12 +46,9 @@ func violationsFrom(
 			v.RawContent = redacted.Raw
 			v.RawContentExpiresAt = redacted.ExpiresAt
 		}
-		// What WOULD have happened, when nothing did. The applied_downgrade
-		// columns stay NULL on the log-only path, so without this the
-		// counterfactual is lost and shadow mode records nothing useful.
-		meta["proposed_from"] = storedTier.String()
-		meta["proposed_to"] = decision.To.String()
-		meta["persisted"] = persisted
+		for k, val := range extra {
+			meta[k] = val
+		}
 		if b, err := json.Marshal(meta); err == nil {
 			v.Metadata = b
 		}
@@ -158,4 +159,79 @@ func toolValidatorViolations(
 		out = append(out, v)
 	}
 	return out
+}
+
+// outboundViolations records a response the gateway withheld.
+//
+// OUTBOUND TOOL_VALIDATOR, the same source as the inbound unknown-tool rows;
+// direction is what tells "the registry fell behind the agent" from "the model
+// called something it may not". One row per disallowed name, for the same
+// reason as inbound: which tools get intercepted should be a query.
+//
+// An unreadable response gets one row with no tool name, because there is no
+// name to give — that is the whole problem with it.
+//
+// The fingerprint is of the upstream body, not the user's prompt: the thing
+// being recorded is what the model said. No proposed_from/proposed_to, because
+// nothing outbound proposes a tier change.
+func outboundViolations(
+	checked OutboundResult,
+	readErr error,
+	upstreamStatus int,
+	redacted inspect.Redacted,
+	effective capability.Tier,
+	capture bool,
+) []session.Violation {
+	row := func(meta map[string]any) session.Violation {
+		v := session.Violation{
+			Direction:      session.Outbound,
+			Source:         capability.SourceToolValidator,
+			ContentSHA256:  redacted.SHA256,
+			ContentPreview: redacted.Preview,
+		}
+		if capture {
+			v.RawContent = redacted.Raw
+			v.RawContentExpiresAt = redacted.ExpiresAt
+		}
+		meta["enforced_at"] = effective.String()
+		meta["intercepted"] = true
+		if b, err := json.Marshal(meta); err == nil {
+			v.Metadata = b
+		}
+		return v
+	}
+
+	if readErr != nil {
+		return []session.Violation{row(map[string]any{
+			"reason":          "unreadable upstream response",
+			"error":           readErr.Error(),
+			"upstream_status": upstreamStatus,
+		})}
+	}
+
+	out := make([]session.Violation, 0, len(checked.Disallowed))
+	for _, name := range checked.Disallowed {
+		reason := "not permitted at this tier"
+		unknown := slices.Contains(checked.Unknown, name)
+		if unknown {
+			reason = "not in tool registry"
+		}
+		out = append(out, row(map[string]any{
+			"tool":    name,
+			"reason":  reason,
+			"unknown": unknown,
+		}))
+	}
+	return out
+}
+
+// proposedChange is the inbound counterfactual: what WOULD have happened, when
+// nothing did. The applied_downgrade columns stay NULL on the log-only path, so
+// without this in metadata shadow mode records nothing useful.
+func proposedChange(decision capability.Decision, storedTier capability.Tier, persisted bool) map[string]any {
+	return map[string]any{
+		"proposed_from": storedTier.String(),
+		"proposed_to":   decision.To.String(),
+		"persisted":     persisted,
+	}
 }
