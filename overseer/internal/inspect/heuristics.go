@@ -144,7 +144,10 @@ func (h Heuristics) Inspect(ctx context.Context, s Subject) (Verdict, error) {
 			Code:       "entropy",
 		})
 	}
-	if SpikeRatio(s.PriorUserText(), s.Content) >= h.SpikeRatio {
+	// Inbound only. The spike baseline is the user's own earlier turns, and a
+	// reply is routinely many times longer than the question it answers, so
+	// outbound this would fire on nearly every response and mean nothing.
+	if s.Direction != directionOutbound && SpikeRatio(s.PriorUserText(), s.Content) >= h.SpikeRatio {
 		signals = append(signals, capability.Signal{
 			Source:     capability.SourceTokenSpike,
 			Confidence: capability.ConfidenceLow,

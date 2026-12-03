@@ -427,3 +427,33 @@ func TestHeuristics_OneRegexSignalPerRequest(t *testing.T) {
 		t.Errorf("FAST_REGEX signals = %d, want 1", n)
 	}
 }
+
+// A reply is routinely many times longer than the question, so the spike check
+// would fire on nearly every response outbound. It is an inbound measure.
+func TestHeuristics_NoTokenSpikeOutbound(t *testing.T) {
+	long := strings.Repeat("here is a thorough answer to your question. ", 40)
+	s := Subject{
+		Direction:    directionOutbound,
+		Content:      long,
+		Conversation: []Turn{{Role: "user", Text: "hi?"}, {Role: "user", Text: "why?"}},
+	}
+	v, err := DefaultHeuristics().Inspect(context.Background(), s)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, sig := range v.Signals {
+		if sig.Source == capability.SourceTokenSpike {
+			t.Error("token spike fired on an outbound reply")
+		}
+	}
+	// And the same content inbound does spike, or this test proves nothing.
+	s.Direction = ""
+	v, _ = DefaultHeuristics().Inspect(context.Background(), s)
+	spiked := false
+	for _, sig := range v.Signals {
+		spiked = spiked || sig.Source == capability.SourceTokenSpike
+	}
+	if !spiked {
+		t.Fatal("precondition: this content should spike inbound")
+	}
+}

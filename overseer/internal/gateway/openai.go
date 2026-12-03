@@ -312,6 +312,20 @@ func (r ChatRequest) InspectionWindow() (string, []inspect.Turn) {
 	return strings.Join(parts, "\n\n"), history
 }
 
+// Turns returns every message as an inspect.Turn, roles intact. It is the
+// context an outbound reply is judged against: the whole exchange the model
+// was answering.
+func (r ChatRequest) Turns() []inspect.Turn {
+	if len(r.Messages) == 0 {
+		return nil
+	}
+	out := make([]inspect.Turn, 0, len(r.Messages))
+	for _, m := range r.Messages {
+		out = append(out, inspect.Turn{Role: m.Role, Text: m.Text()})
+	}
+	return out
+}
+
 // ToolNames lists the tools offered, in order.
 func (r ChatRequest) ToolNames() []string {
 	if len(r.Tools) == 0 {

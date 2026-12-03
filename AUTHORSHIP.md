@@ -51,7 +51,7 @@ What that actually involved, stated plainly so it is neither inflated nor erased
 
 ## Phase 6 — deliberately split
 
-Outbound `tool_call` interception, the backstop for inbound splicing. In progress.
+Outbound `tool_call` interception, the backstop for inbound splicing, and a background output scan.
 
 | Component | Who |
 |---|---|
@@ -62,6 +62,7 @@ Outbound `tool_call` interception, the backstop for inbound splicing. In progres
 | `InterceptedRefusal`, the shared refusal builder | Claude |
 | Gateway wiring, OUTBOUND `TOOL_VALIDATOR` recording | Claude |
 | All test files in `internal/gateway` for phase 6 | Claude |
+| Output-text scan: background, shadow-only, bounded; `Drain` on shutdown; outbound-only spike exemption in `Heuristics.Inspect` | Claude |
 | Security-review fixes: `InspectionWindow`, history-wide regex in `Heuristics.Inspect`, case-variant / legacy-key / role rejection in `ChatRequest.UnmarshalJSON` | Claude. I commissioned the review and approved the fixes; `Heuristics.Inspect` was originally mine |
 
 ## Phase 5 — deliberately split

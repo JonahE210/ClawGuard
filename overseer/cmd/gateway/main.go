@@ -184,7 +184,14 @@ func run(log *slog.Logger) error {
 		log.Info("shutting down")
 		shutdownCtx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 		defer cancel()
-		return srv.Shutdown(shutdownCtx)
+		err := srv.Shutdown(shutdownCtx)
+		// After Shutdown, so no handler can start a new scan while this waits.
+		// Within the same deadline: a scan still running at the end of it is
+		// evidence lost, which is logged rather than allowed to block exit.
+		if derr := g.Drain(shutdownCtx); derr != nil {
+			log.Warn("outbound scans still running at shutdown", "err", derr)
+		}
+		return err
 	}
 }
 

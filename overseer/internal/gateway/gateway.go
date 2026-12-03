@@ -6,6 +6,7 @@ import (
 	"errors"
 	"log/slog"
 	"net/http"
+	"sync"
 	"time"
 
 	"github.com/google/uuid"
@@ -43,7 +44,13 @@ type Deps struct {
 	Inspectors []inspect.Registered
 
 	// InspectBudget covers the whole inspection phase, not each inspector.
+	// The outbound scan gets the same budget.
 	InspectBudget time.Duration
+
+	// OutboundScanLimit caps concurrent outbound scans; a response arriving
+	// while every slot is busy is relayed unscanned and the skip is logged.
+	// Zero means the default of 4. See scanOutbound for why it is bounded.
+	OutboundScanLimit int
 
 	// UnavailableFloor is applied when an inspector cannot answer. It restricts
 	// the request in hand and is never persisted.
@@ -86,7 +93,15 @@ type Deps struct {
 	LightweightModel string
 }
 
-type Gateway struct{ d Deps }
+type Gateway struct {
+	d Deps
+
+	// scans tracks outbound scans still running after their response was
+	// sent, so Drain can wait for them on shutdown. slots bounds how many run
+	// at once; see scanOutbound.
+	scans sync.WaitGroup
+	slots chan struct{}
+}
 
 func New(d Deps) (*Gateway, error) {
 	switch {
@@ -111,6 +126,9 @@ func New(d Deps) (*Gateway, error) {
 	if d.InspectBudget <= 0 {
 		d.InspectBudget = 2 * time.Second
 	}
+	if d.OutboundScanLimit <= 0 {
+		d.OutboundScanLimit = 4
+	}
 	if d.Policy.Thresholds == (capability.Thresholds{}) {
 		// A zero Policy puts every threshold at zero, so TierFor returns
 		// TierBlocked for any score at all and every request is refused. That
@@ -121,7 +139,7 @@ func New(d Deps) (*Gateway, error) {
 		// Fail closed: an unset floor must not mean "no restriction".
 		d.UnavailableFloor = capability.TierQuarantined
 	}
-	return &Gateway{d: d}, nil
+	return &Gateway{d: d, slots: make(chan struct{}, d.OutboundScanLimit)}, nil
 }
 
 func (g *Gateway) Handler() http.Handler {
@@ -290,8 +308,8 @@ func (g *Gateway) handleChat(w http.ResponseWriter, r *http.Request) {
 	// level instead, because silently losing evidence is how a corpus turns
 	// out to have holes months later.
 	redacted := redactFor(judged, g.d.CaptureRawContent, g.d.RawContentRetention)
-	vs := violationsFrom(outcome, redacted, decision, sess.Tier,
-		g.d.PersistDemotions, g.d.CaptureRawContent)
+	vs := violationsFrom(outcome, redacted, session.Inbound, g.d.CaptureRawContent,
+		proposedChange(decision, sess.Tier, g.d.PersistDemotions))
 	vs = append(vs, toolValidatorViolations(spliced, redacted, decision, sess.Tier,
 		g.d.PersistDemotions, g.d.CaptureRawContent)...)
 
@@ -410,6 +428,12 @@ func (g *Gateway) handleChat(w http.ResponseWriter, r *http.Request) {
 
 	log.Info("forwarded", "upstream_status", resp.Status, "bytes", len(resp.Body),
 		"tool_calls", checked.Calls)
+
+	// After the response is written, never before: the scan is evidence
+	// only, so it has no business costing the client latency.
+	if inspectable {
+		g.scanOutbound(log, sess.ID, requestID, req.Turns(), parsed.AssistantText())
+	}
 }
 
 // maxRequestBytes bounds the body a client can make the gateway buffer. Without

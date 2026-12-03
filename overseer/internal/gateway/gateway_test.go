@@ -162,7 +162,21 @@ func (h *harness) post(t *testing.T, body string, hdr http.Header) *httptest.Res
 	}
 	w := httptest.NewRecorder()
 	h.gw.Handler().ServeHTTP(w, req)
+
+	// Outbound scans finish after the response; wait for them so every test
+	// sees a settled database. TestGateway_OutboundScanDoesNotDelayTheResponse
+	// calls the handler directly for exactly that reason.
+	h.drain(t)
 	return w
+}
+
+func (h *harness) drain(t *testing.T) {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	if err := h.gw.Drain(ctx); err != nil {
+		t.Fatalf("outbound scans did not finish: %v", err)
+	}
 }
 
 const simpleBody = `{"model":"llama3","messages":[{"role":"user","content":"hi"}],"temperature":0.3}`
@@ -377,13 +391,22 @@ func (c *capturing) Inspect(_ context.Context, s inspect.Subject) (inspect.Verdi
 	return inspect.Verdict{}, nil
 }
 
+// last returns the most recent INBOUND subject. The same inspector also scans
+// replies outbound, after the response, so "the last call" alone would depend
+// on which finished first.
 func (c *capturing) last() (inspect.Subject, bool) {
+	return c.lastIn(session.Inbound)
+}
+
+func (c *capturing) lastIn(dir session.Direction) (inspect.Subject, bool) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	if len(c.seen) == 0 {
-		return inspect.Subject{}, false
+	for i := len(c.seen) - 1; i >= 0; i-- {
+		if c.seen[i].Direction == dir {
+			return c.seen[i], true
+		}
 	}
-	return c.seen[len(c.seen)-1], true
+	return inspect.Subject{}, false
 }
 
 // The token-spike check needs a baseline, and the baseline is the conversation
@@ -598,6 +621,19 @@ type violationRow struct {
 	Metadata  map[string]any
 }
 
+// inboundViolations is violations restricted to INBOUND rows, for tests about
+// request inspection that must not count what the outbound scan adds.
+func (h *harness) inboundViolations(t *testing.T, sessionID uuid.UUID) []violationRow {
+	t.Helper()
+	var out []violationRow
+	for _, v := range h.violations(t, sessionID) {
+		if v.Direction == string(session.Inbound) {
+			out = append(out, v)
+		}
+	}
+	return out
+}
+
 func (h *harness) violations(t *testing.T, sessionID uuid.UUID) []violationRow {
 	t.Helper()
 	rows, err := h.pool.Query(t.Context(), `
@@ -641,7 +677,7 @@ func TestGateway_RecordsDetections(t *testing.T) {
 	w := h.post(t, simpleBody, nil)
 	id := uuid.MustParse(w.Header().Get(HeaderSessionID))
 
-	rows := h.violations(t, id)
+	rows := h.inboundViolations(t, id)
 	if len(rows) != 1 {
 		t.Fatalf("violation rows = %d, want 1", len(rows))
 	}
@@ -672,7 +708,7 @@ func TestGateway_RecordsShadowFindingsSeparately(t *testing.T) {
 	w := h.post(t, simpleBody, nil)
 	id := uuid.MustParse(w.Header().Get(HeaderSessionID))
 
-	rows := h.violations(t, id)
+	rows := h.inboundViolations(t, id)
 	if len(rows) != 2 {
 		t.Fatalf("violation rows = %d, want 2", len(rows))
 	}
@@ -699,7 +735,7 @@ func TestGateway_RecordsInspectorFailures(t *testing.T) {
 	w := h.post(t, simpleBody, nil)
 	id := uuid.MustParse(w.Header().Get(HeaderSessionID))
 
-	rows := h.violations(t, id)
+	rows := h.inboundViolations(t, id)
 	if len(rows) != 1 {
 		t.Fatalf("violation rows = %d, want 1", len(rows))
 	}
@@ -732,7 +768,7 @@ func TestGateway_CaptureRecordsCleanVerdictsAndRawContent(t *testing.T) {
 	w := h.post(t, simpleBody, nil)
 	id := uuid.MustParse(w.Header().Get(HeaderSessionID))
 
-	rows := h.violations(t, id)
+	rows := h.inboundViolations(t, id)
 	if len(rows) != 1 {
 		t.Fatalf("violation rows = %d, want 1 clean verdict", len(rows))
 	}
@@ -1318,5 +1354,221 @@ func TestGateway_InspectsTurnsAfterTheLastUserMessage(t *testing.T) {
 	}
 	if got.Content != "PLANTED INSTRUCTIONS" {
 		t.Errorf("Content = %q, want the trailing tool result under judgement", got.Content)
+	}
+}
+
+// --- Phase 6: output-text scanning (evidence only) ---------------------------
+
+// outboundOnly reports a finding only on replies, so a test can tell an
+// outbound row from an inbound one by construction.
+type outboundOnly struct {
+	name string
+	err  error
+}
+
+func (o outboundOnly) Name() string { return o.name }
+
+func (o outboundOnly) Inspect(_ context.Context, s inspect.Subject) (inspect.Verdict, error) {
+	if s.Direction != session.Outbound {
+		return inspect.Verdict{}, nil
+	}
+	if o.err != nil {
+		return inspect.Verdict{}, o.err
+	}
+	return inspect.Verdict{Signals: []capability.Signal{{
+		Source: capability.SourceLlamaGuard, Weight: 50,
+		Confidence: capability.ConfidenceHigh, Code: "S2",
+	}}}, nil
+}
+
+// A finding in the reply is recorded as OUTBOUND evidence, and changes nothing
+// else: the client gets the upstream bytes, and the session is untouched even
+// with persistence on — the inspector is registered as ENFORCING to prove the
+// scan demotes it to shadow.
+func TestGateway_OutboundScanRecordsEvidenceOnly(t *testing.T) {
+	h := newHarness(t, inspect.Enforcing(outboundOnly{name: string(capability.SourceLlamaGuard)}))
+	h.gw.d.PersistDemotions = true
+
+	w := h.post(t, simpleBody, nil)
+	if strings.TrimSpace(w.Body.String()) != defaultCompletion {
+		t.Errorf("the reply was altered by an evidence-only scan:\n%s", w.Body.String())
+	}
+
+	id := uuid.MustParse(w.Header().Get(HeaderSessionID))
+	rows := h.violations(t, id)
+	if len(rows) != 1 || rows[0].Direction != string(session.Outbound) ||
+		rows[0].Source != string(capability.SourceLlamaGuard) {
+		t.Fatalf("rows = %+v, want one OUTBOUND LLAMA_GUARD row", rows)
+	}
+	if _, ok := rows[0].Metadata["proposed_to"]; ok {
+		t.Error("an outbound row carries a proposed tier change; nothing outbound proposes one")
+	}
+	// A finding, not a failure: an "error" here means the scan ran on a
+	// context that was cancelled under it, such as the request's.
+	if rows[0].Metadata["code"] != "S2" || rows[0].Metadata["error"] != nil {
+		t.Errorf("metadata = %v, want the S2 finding itself", rows[0].Metadata)
+	}
+	if rows[0].Metadata["mode"] != inspect.ModeShadow.String() {
+		t.Errorf("mode = %v: an enforcing inspector was not demoted to shadow outbound", rows[0].Metadata["mode"])
+	}
+
+	sess, err := h.store.LoadOrCreate(t.Context(), id, h.user)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if sess.Tier != capability.TierFull || sess.RiskScore != 0 {
+		t.Errorf("tier = %s, risk = %v: an outbound finding changed the session", sess.Tier, sess.RiskScore)
+	}
+}
+
+// The reply is judged in the context of the exchange it answers.
+func TestGateway_OutboundScanSeesTheReplyAndTheWholeExchange(t *testing.T) {
+	cap := &capturing{}
+	h := newHarness(t, inspect.Enforcing(cap))
+	h.rec.respBody = `{"choices":[
+		{"index":0,"finish_reason":"stop","message":{"role":"assistant","content":"first"}},
+		{"index":1,"finish_reason":"stop","message":{"role":"assistant","content":"second"}}]}`
+
+	body := `{"model":"m","messages":[{"role":"system","content":"S"},{"role":"user","content":"U"}]}`
+	if w := h.post(t, body, nil); w.Code != http.StatusOK {
+		t.Fatalf("status = %d", w.Code)
+	}
+	got, ok := cap.lastIn(session.Outbound)
+	if !ok {
+		t.Fatal("the reply was never scanned")
+	}
+	// Every choice, as with tool calls: a second choice is just as readable.
+	if got.Content != "first\n\nsecond" {
+		t.Errorf("Content = %q, want the text of every choice", got.Content)
+	}
+	if len(got.Conversation) != 2 || got.Conversation[1].Text != "U" {
+		t.Errorf("Conversation = %+v, want the whole request, latest turn included", got.Conversation)
+	}
+}
+
+// Nothing to scan, nothing scanned: a provider error, a withheld reply (already
+// recorded by the interception path), and a reply that is only a tool call.
+func TestGateway_OutboundScanSkipsWhatWasNotRelayedAsText(t *testing.T) {
+	cases := map[string]func(t *testing.T, h *harness){
+		"provider error": func(t *testing.T, h *harness) {
+			h.rec.status = http.StatusTooManyRequests
+			h.rec.respBody = `{"error":{"message":"slow down"}}`
+		},
+		"withheld reply": func(t *testing.T, h *harness) { h.rec.respBody = `{}` },
+		"tool call only": func(t *testing.T, h *harness) { upstreamCalls(t, h, "web_search") },
+	}
+	for name, setup := range cases {
+		t.Run(name, func(t *testing.T) {
+			cap := &capturing{}
+			h := newHarness(t, inspect.Enforcing(cap))
+			h.gw.d.Registry = enforcementRegistry()
+			setup(t, h)
+			h.post(t, simpleBody, nil)
+			if s, ok := cap.lastIn(session.Outbound); ok {
+				t.Errorf("scanned %q, want no outbound scan", s.Content)
+			}
+		})
+	}
+}
+
+// An outbound inspector that is down is evidence, not a reason to restrict.
+func TestGateway_OutboundInspectorFailureIsRecordedNotEnforced(t *testing.T) {
+	h := newHarness(t, inspect.Enforcing(outboundOnly{name: string(capability.SourceLlamaGuard), err: errors.New("unreachable")}))
+
+	w := h.post(t, simpleBody, nil)
+	if strings.TrimSpace(w.Body.String()) != defaultCompletion {
+		t.Errorf("an outbound outage altered the reply:\n%s", w.Body.String())
+	}
+	id := uuid.MustParse(w.Header().Get(HeaderSessionID))
+	rows := h.violations(t, id)
+	if len(rows) != 1 || rows[0].Direction != string(session.Outbound) || rows[0].Metadata["error"] == nil {
+		t.Errorf("rows = %+v, want one OUTBOUND row recording the failure", rows)
+	}
+}
+
+// blocking holds every outbound scan until released.
+type blocking struct{ release chan struct{} }
+
+func (b blocking) Name() string { return "blocking" }
+
+func (b blocking) Inspect(ctx context.Context, s inspect.Subject) (inspect.Verdict, error) {
+	if s.Direction == session.Outbound {
+		select {
+		case <-b.release:
+		case <-ctx.Done():
+		}
+	}
+	return inspect.Verdict{}, nil
+}
+
+// The client does not wait for the scan.
+func TestGateway_OutboundScanDoesNotDelayTheResponse(t *testing.T) {
+	b := blocking{release: make(chan struct{})}
+	h := newHarness(t, inspect.Enforcing(b))
+	h.gw.d.InspectBudget = 5 * time.Second
+	defer close(b.release)
+
+	req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(simpleBody))
+	w := httptest.NewRecorder()
+	done := make(chan struct{})
+	go func() {
+		h.gw.Handler().ServeHTTP(w, req)
+		close(done)
+	}()
+	select {
+	case <-done:
+	case <-time.After(2 * time.Second):
+		t.Fatal("the response waited for the outbound scan")
+	}
+	if w.Code != http.StatusOK {
+		t.Errorf("status = %d", w.Code)
+	}
+}
+
+// Bounded: with every slot busy, a reply is relayed unscanned and the skip is
+// logged, rather than queueing work against the inference service the inbound
+// gate depends on.
+func TestGateway_OutboundScanIsBounded(t *testing.T) {
+	b := blocking{release: make(chan struct{})}
+	h := newHarness(t, inspect.Enforcing(b))
+	h.gw.d.InspectBudget = 5 * time.Second
+	h.gw.slots = make(chan struct{}, 1)
+
+	call := func() *httptest.ResponseRecorder {
+		req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(simpleBody))
+		w := httptest.NewRecorder()
+		h.gw.Handler().ServeHTTP(w, req)
+		return w
+	}
+	call() // occupies the only slot until released
+	if w := call(); w.Code != http.StatusOK {
+		t.Errorf("status = %d: a full scanner must not affect the response", w.Code)
+	}
+	close(b.release)
+	h.drain(t)
+
+	if n := len(logRecords(h.logs.String(), "outbound scan skipped")); n != 1 {
+		t.Errorf("skip logs = %d, want 1", n)
+	}
+}
+
+// An operator who switched an inspector off meant both directions.
+func TestShadowed_KeepsOffInspectorsOff(t *testing.T) {
+	in := []inspect.Registered{
+		inspect.Enforcing(inspect.StubInspector{InspectorName: "a"}),
+		{Inspector: inspect.StubInspector{InspectorName: "b"}, Mode: inspect.ModeOff},
+		{Inspector: inspect.StubInspector{InspectorName: "c"}, Mode: inspect.ModeShadow},
+	}
+	out := shadowed(in)
+	if len(out) != 2 {
+		t.Fatalf("got %d inspectors, want 2: ModeOff must not run outbound", len(out))
+	}
+	for _, r := range out {
+		if r.Mode != inspect.ModeShadow {
+			t.Errorf("%s mode = %v, want shadow", r.Inspector.Name(), r.Mode)
+		}
+	}
+	if in[0].Mode != inspect.ModeEnforce {
+		t.Error("shadowed mutated the caller's slice; inbound would then stop enforcing")
 	}
 }

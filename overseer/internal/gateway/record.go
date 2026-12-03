@@ -22,19 +22,22 @@ import (
 // cannot be computed from positives alone, so the negatives have to exist; but
 // writing a row per inspector per request forever is a permanent cost for a
 // bounded exercise.
+//
+// Both directions use it. Inbound passes the proposed tier change as extra, so
+// shadow mode records the counterfactual; outbound passes nil, because nothing
+// outbound proposes one.
 func violationsFrom(
 	outcome inspect.Outcome,
 	redacted inspect.Redacted,
-	decision capability.Decision,
-	storedTier capability.Tier,
-	persisted bool,
+	dir session.Direction,
 	capture bool,
+	extra map[string]any,
 ) []session.Violation {
 	var out []session.Violation
 
 	base := func(src capability.Source, meta map[string]any) session.Violation {
 		v := session.Violation{
-			Direction:      session.Inbound,
+			Direction:      dir,
 			Source:         src,
 			ContentSHA256:  redacted.SHA256,
 			ContentPreview: redacted.Preview,
@@ -43,12 +46,9 @@ func violationsFrom(
 			v.RawContent = redacted.Raw
 			v.RawContentExpiresAt = redacted.ExpiresAt
 		}
-		// What WOULD have happened, when nothing did. The applied_downgrade
-		// columns stay NULL on the log-only path, so without this the
-		// counterfactual is lost and shadow mode records nothing useful.
-		meta["proposed_from"] = storedTier.String()
-		meta["proposed_to"] = decision.To.String()
-		meta["persisted"] = persisted
+		for k, val := range extra {
+			meta[k] = val
+		}
 		if b, err := json.Marshal(meta); err == nil {
 			v.Metadata = b
 		}
@@ -223,4 +223,15 @@ func outboundViolations(
 		}))
 	}
 	return out
+}
+
+// proposedChange is the inbound counterfactual: what WOULD have happened, when
+// nothing did. The applied_downgrade columns stay NULL on the log-only path, so
+// without this in metadata shadow mode records nothing useful.
+func proposedChange(decision capability.Decision, storedTier capability.Tier, persisted bool) map[string]any {
+	return map[string]any{
+		"proposed_from": storedTier.String(),
+		"proposed_to":   decision.To.String(),
+		"persisted":     persisted,
+	}
 }

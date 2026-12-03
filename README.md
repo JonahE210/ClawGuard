@@ -146,8 +146,11 @@ outbound layer is the backstop, not a duplicate:
 1. **`tool_call` interception** — evaluate every requested call against the current allowlist
    *before execution*. A hallucinated or coerced call to a disabled or out-of-bounds tool is
    intercepted here.
-2. **Output scan** — Llama Guard 3 over the generated assistant text before it returns to the
-   client.
+2. **Output scan** — the configured inspectors (heuristics and Llama Guard 3) over the generated
+   assistant text, **after** it returns to the client, as evidence only. Deterministic checks
+   enforce; probabilistic ones observe until phase 7 can measure their false-positive rate. Scans
+   are capped (`OutboundScanLimit`, default 4) and dropped rather than queued when full, because
+   the inference service is shared with the inbound gate, which fails closed.
 3. **Audit logging** — asynchronous; writes violations, previews and risk diffs to Postgres
    without blocking the response.
 
@@ -187,9 +190,8 @@ stops being achievable as soon as an `ALTER` is needed — see the hand-written 
 | `overseer/cmd/migrate` | **[built]** | Applies pending migrations; `-dry-run` gates a deploy |
 | `overseer/cmd/reset-user` | **[built]** | Clears a user's risk. The only path that lowers a tier |
 | `overseer/internal/inspect` | **[built]** | Fast heuristics (regex, entropy, token spike) and the Llama Guard 3 client, concurrent under one budget; hashing and redaction |
-| `overseer/internal/gateway` | **[built]** | The reverse proxy: OpenAI-compatible wire types, inspection, tool splicing, `tool_choice` reconciliation, model routing, tier-3 refusal |
-| `overseer/cmd/gateway` | **[built]** | Runs the proxy. Inbound enforcement is wired; `PERSIST_DEMOTIONS` is off by default, and outbound interception is phase 6 |
-| Gateway, heuristics, tool splicer | **[planned]** | Not started. Nothing above is on a request path yet |
+| `overseer/internal/gateway` | **[built]** | The reverse proxy: OpenAI-compatible wire types, inspection, tool splicing, `tool_choice` reconciliation, model routing, tier-3 refusal, outbound `tool_call` interception, background output scan |
+| `overseer/cmd/gateway` | **[built]** | Runs the proxy. Inbound and outbound enforcement are wired; `PERSIST_DEMOTIONS` is off by default |
 
 ---
 
@@ -232,10 +234,14 @@ Loaded from `.env` (gitignored).
    reconciliation, model routing per tier, tier-3 static refusal.~~ **Done.** The splice is ~1.4 µs
    over an already-parsed struct and adds no round trips. Writing demotions stays behind
    `PERSIST_DEMOTIONS` until phase 7 can calibrate the thresholds.
-6. **Outbound inspection (next)** — `tool_call` allowlist enforced before execution, output scan,
+6. ~~**Outbound inspection** — `tool_call` allowlist enforced before execution, output scan,
    async audit writer. This is the backstop for tools still named in prior message history, which
-   inbound splicing cannot remove.
-7. **Evaluation** — a labelled corpus (benign / injection / harmful) and an offline scoring
+   inbound splicing cannot remove.~~ **Done.** A forbidden call, or a 2xx the gateway cannot read,
+   is withheld and replaced by a refusal that names neither tool nor tier. The output scan runs
+   after the response and records only. The phase also closed two inbound bypasses found in
+   security review: an inspection window anchored on the last user turn, and case-variant keys
+   (`"Tools"`) that Go upstreams bind but the splice did not see.
+7. **Evaluation (next)** — a labelled corpus (benign / injection / harmful) and an offline scoring
    script. The thresholds are arbitrary until something measures the false-positive rate, and
    since a demotion restricts a real user, that is the number that decides whether this is usable.
 8. **Hardening** — load testing against the latency budget, chaos-testing the inference
