@@ -15,12 +15,12 @@ package dbtest
 
 import (
 	"context"
-	"fmt"
+	"crypto/rand"
+	"encoding/hex"
 	"os"
 	"path/filepath"
 	"sync"
 	"testing"
-	"time"
 
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
@@ -107,7 +107,11 @@ func Pool(t *testing.T) (*pgxpool.Pool, context.Context) {
 	}
 
 	ctx := context.Background()
-	schema := fmt.Sprintf("guard_test_%d", time.Now().UnixNano())
+	// Random, not a timestamp. `go test ./...` runs package binaries in
+	// parallel against one database, and the macOS clock has microsecond
+	// resolution, so two packages could mint the same UnixNano name and the
+	// second CREATE SCHEMA failed. 64 random bits make that negligible.
+	schema := "guard_test_" + randomSuffix(t)
 
 	cfg, err := pgxpool.ParseConfig(dsn)
 	if err != nil {
@@ -174,4 +178,13 @@ func ApplyMigration(t *testing.T, ctx context.Context, pool *pgxpool.Pool) {
 	// Applying nothing is legitimate on a second call: the ledger records what
 	// has run. Pool checks below that the schema actually materialised.
 	_ = applied
+}
+
+func randomSuffix(t *testing.T) string {
+	t.Helper()
+	b := make([]byte, 8)
+	if _, err := rand.Read(b); err != nil {
+		t.Fatalf("generating schema name: %v", err)
+	}
+	return hex.EncodeToString(b)
 }
