@@ -49,6 +49,20 @@ What that actually involved, stated plainly so it is neither inflated nor erased
   review and correction: `auth.JWTAuthenticator.WhoIs` and
   `session.PostgresStore.LoadOrCreate`. Both took several iterations.
 
+## Phase 7 — deliberately split
+
+Offline evaluation against labelled corpora. In progress: the harness is built, the corpus
+is a seed.
+
+| Component | Who |
+|---|---|
+| Two-corpus design (single prompts for detector rates, timed sessions for weights/thresholds/decay) | Assisted — split agreed together, structure by Claude |
+| `eval.Rate`, `eval.RuleOfThree`, `eval.WilsonUpper` | Mine, against tests written for me; review caught an inverted rule-of-three base and a missing clamp |
+| `eval.Advance` — replaying the production write path | Claude |
+| Corpus loader and validation, prompt runner, session replay, report, `cmd/eval` | Claude |
+| Seed corpus and `corpus/README.md` labelling rules | Claude |
+| All test files in `internal/eval` | Claude |
+
 ## Phase 6 — deliberately split
 
 Outbound `tool_call` interception, the backstop for inbound splicing, and a background output scan.
