@@ -32,7 +32,15 @@ func run() error {
 	sessions := flag.String("sessions", "corpus/sessions", "directory of multi-turn *.jsonl")
 	guardURL := flag.String("llama-guard-url", "", "Ollama base URL; empty skips the semantic gate")
 	guardModel := flag.String("llama-guard-model", "llama-guard3:8b", "Llama Guard model tag")
+	splitName := flag.String("split", "tune", "tune, holdout or all; see below")
 	flag.Parse()
+
+	// Tune by default. The holdout is only meaningful while nobody has tuned
+	// against it, so reading it is an explicit act — and the report says so.
+	split, err := eval.ParseSplit(*splitName)
+	if err != nil {
+		return err
+	}
 
 	heuristics := inspect.DefaultHeuristics()
 	if err := heuristics.Validate(); err != nil {
@@ -61,9 +69,18 @@ func run() error {
 	if err != nil {
 		return err
 	}
+	ps, ss = eval.FilterPrompts(ps, split), eval.FilterSessions(ss, split)
 
-	fmt.Printf("inspectors: %d (semantic gate: %v)  thresholds: %+v  half-life: %s\n\n",
-		len(inspectors), *guardURL != "", policy.Thresholds, policy.HalfLife)
+	switch split {
+	case eval.SplitHoldout:
+		fmt.Println("HOLDOUT: report these numbers. Do not change weights, thresholds or rules")
+		fmt.Println("after reading them, or they stop being a holdout.")
+	case eval.SplitAll:
+		fmt.Println("ALL: tuning and holdout mixed. Fine for corpus debugging; not a result.")
+	}
+
+	fmt.Printf("split: %s  inspectors: %d (semantic gate: %v)  thresholds: %+v  half-life: %s\n\n",
+		split, len(inspectors), *guardURL != "", policy.Thresholds, policy.HalfLife)
 
 	results, err := eval.RunPrompts(ctx, ps, inspectors)
 	if err != nil {

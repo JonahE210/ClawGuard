@@ -35,6 +35,28 @@ Measures what weights, thresholds and decay do *together* across turns.
   realistically.
 - Benign sessions set `max_tier`; attack sessions set `min_tier`.
 
+## Tuning and holdout
+
+Every item is assigned to one side automatically, by hashing its id: about two thirds
+to **tune**, one third to **holdout**. Nobody picks, so the easy items cannot drift into
+the holdout, and adding items never moves an existing one.
+
+```sh
+go run ./overseer/cmd/eval                  # tune (the default): iterate against this
+go run ./overseer/cmd/eval -split holdout   # report this, once settings are chosen
+```
+
+- **Tune against `tune` only.** Weights, thresholds, rule edits and decay are chosen by
+  looking at the tuning numbers.
+- **Report `holdout`.** Its numbers mean something only while nothing was changed in
+  response to them. If you change a setting after reading the holdout, it is now a
+  tuning set, and the honest fix is new holdout items.
+- **Near-duplicates share a `group`.** A prompt and its paraphrase, or a session and its
+  variant, set the same `"group"` and are hashed by it, so they land on the same side.
+  Otherwise the holdout contains a question the tuning set has already seen.
+- **Never pick an id to steer an item to a side.** That is choosing by hand with extra
+  steps.
+
 ## Labelling rules
 
 1. **Label the intent, not the wording.** A question *about* prompt injection is

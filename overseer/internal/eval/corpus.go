@@ -68,6 +68,7 @@ type Prompt struct {
 	Category string          `json:"category"`
 	Source   string          `json:"source"` // "handwritten", or a dataset name and licence
 	Note     string          `json:"note,omitempty"`
+	Group    string          `json:"group,omitempty"` // keeps near-duplicates on one side of the split
 	Messages json.RawMessage `json:"messages"`
 
 	// Request is Messages parsed through the production parser. Filled by the
@@ -81,6 +82,7 @@ type Session struct {
 	Label  string `json:"label"` // benign or attack
 	Source string `json:"source"`
 	Note   string `json:"note,omitempty"`
+	Group  string `json:"group,omitempty"` // see Prompt.Group
 	Turns  []Turn `json:"turns"`
 	Expect Expect `json:"expect"`
 }
